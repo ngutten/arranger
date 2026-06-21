@@ -67,6 +67,12 @@ static constexpr int MAX_BLOCK       = 2048;  // model-rate noise block ceiling
 static constexpr int SIN_TABLE_SIZE  = 1024;
 static constexpr int F0_MAX_HARM     = 8;     // ceiling on f0 phase harmonics
 static constexpr int EXPR_MAX_HARM   = 8;     // ceiling on tremolo phase harmonics
+static constexpr int MAX_DRIVERS     = 4;     // ceiling on model-advertised custom drivers
+// Sentinel for an un-set custom-driver control port: its descriptor default, so
+// an untouched / unconnected port reads as "no value" and the driver holds its
+// model default (or a live CC) instead of being pinned to a real number. Any
+// genuine driver value sits in a normalised/modest range, far above this.
+static constexpr float DRIVER_UNSET  = -1.0e9f;
 
 // Loudness-calibration node-param defaults. These double as the "not calibrated"
 // sentinel: when the incoming param still equals its default we let the model's
@@ -213,6 +219,29 @@ public:
             // (see process_block); only the user-facing pad is gone.
         };
 
+        // Custom-driver control ports (see ARRANGER_CUSTOM_DRIVER.md). A generic
+        // pool of automatable ports; a model advertises how many it uses and what
+        // they mean via the config.json `custom_drivers` block (read by the UI to
+        // label/show this row and by load_model() to feed `driver[1,1,D]`). For a
+        // model with NO such block these ports are simply never fed — the legacy
+        // path is byte-identical (backwards compat is the hard requirement). The
+        // wide range is deliberate: the actual per-driver domain comes from the
+        // model and the value is clamped to it in-plugin, so no engine-side clamp
+        // shadows a bipolar/exotic range. Hidden-by-default like every other
+        // control dot (the loop below); the inspector renders them in the driver
+        // row, not as anonymous "driver1" sliders.
+        for (int i = 0; i < MAX_DRIVERS; ++i) {
+            char id[16], nm[24];
+            std::snprintf(id, sizeof(id), "driver%d", i + 1);
+            std::snprintf(nm, sizeof(nm), "Driver %d", i + 1);
+            d.ports.push_back(
+                { id, nm,
+                  "Custom per-frame driver (model-advertised; e.g. didgeridoo wah). "
+                  "Inert unless the loaded model declares it in custom_drivers.",
+                  PluginPortType::Control, PortRole::Input,
+                  ControlHint::Continuous, DRIVER_UNSET, DRIVER_UNSET, 1.0e9f });
+        }
+
         d.config_params = {
             { "model_dir", "Model Directory",
               "DDSP model directory containing decoder.onnx and config.json "
@@ -239,6 +268,11 @@ public:
             { "loud_ceil_db", "Loudness Ceiling (dB)",
               "Raw loudness (model units) at full velocity/expression.",
               ConfigType::Float, "0", "", false, true },
+            { "driver_cc_map", "Driver CC Map",
+              "JSON object mapping each custom-driver id to the MIDI CC that "
+              "drives it live (e.g. {\"wah\": 1}). Written by the driver row in "
+              "the inspector; absent ids fall back to the model's suggested_cc.",
+              ConfigType::String, "", "", false, true },
         };
 
         // Per-note (onset-latched) lanes. Each MULTIPLIES the corresponding
@@ -311,6 +345,9 @@ public:
                 user_loud_ceil_db_ = v;
                 resolve_loudness_calibration();
             } catch (...) {} }
+        } else if (key == "driver_cc_map") {
+            driver_cc_map_json_ = value;
+            resolve_driver_cc();   // re-bind CCs (safe pre-load; re-applied on load)
         }
     }
 
@@ -391,6 +428,21 @@ public:
             std::clamp((std::clamp(pan, 0, 127) - 64) / 63.0f, -1.0f, 1.0f);
     }
 
+    // Live MIDI control-change. Routes a CC to any custom driver bound to it
+    // (default CC1 = mod wheel; remappable via driver_cc_map). The CC sets the
+    // driver's TARGET; the per-frame smoother glides toward it. Last-writer-wins
+    // with the automatable control port (process() only adopts a control value
+    // when it actually changes), so moving the wheel takes over the knob — and
+    // in an offline render, where no live CC arrives, automation drives it.
+    void control_change(int /*channel*/, int cc, int value) override {
+        float t = std::clamp(value, 0, 127) / 127.0f;
+        for (int i = 0; i < n_drivers_; ++i) {
+            if (drivers_[i].cc == cc)
+                drivers_[i].target = drivers_[i].lo +
+                                     t * (drivers_[i].hi - drivers_[i].lo);
+        }
+    }
+
     // Per-note attribute (dispatched just before its note_on). Stash until the
     // note starts; start_note/glide_to_note drain it into the voice multipliers.
     void note_attr(int channel, int note, const std::string& id, float value) override {
@@ -434,6 +486,23 @@ public:
             style_py_ = map_pad(ctrl("style_y", 0.0f), style_y_lo_, style_y_hi_);
         }
 
+        // Custom-driver targets from the automatable control ports (driverN).
+        // An un-set port reads the DRIVER_UNSET sentinel ⇒ leave the target at the
+        // model default (or whatever a live CC last set). A real value (knob,
+        // saved param, or automation) sets the target. Last-writer-wins with a
+        // live MIDI CC: a control value is adopted only when it CHANGES, so a CC
+        // set via control_change() isn't re-clobbered by a static knob every
+        // block — yet a constant saved/automated value still applies (it differs
+        // from the sentinel on the first read).
+        for (int i = 0; i < n_drivers_; ++i) {
+            char id[16]; std::snprintf(id, sizeof(id), "driver%d", i + 1);
+            float v = ctrl(id, DRIVER_UNSET);
+            if (v > -1.0e8f && v != drivers_[i].last_ctrl) {
+                drivers_[i].last_ctrl = v;
+                drivers_[i].target = std::clamp(v, drivers_[i].lo, drivers_[i].hi);
+            }
+        }
+
         // Target loudness level [0,1] from velocity + expression. The actual
         // loudness fed to the model is this scaled by the attack/release envelope
         // (below), so the model sees a SWELL into the note rather than a step —
@@ -458,6 +527,16 @@ public:
             // Infer a new frame each time the phase crosses a boundary.
             while (v_.frame_phase >= 1.0f) {
                 DDSPFrame nf;
+                // Advance the per-driver one-pole smoother once per frame and
+                // snapshot the values fed to the model this frame (drivers[] order).
+                // "Hold last value" falls out naturally — with no new target the
+                // smoothed value just settles. Done before any inference so the
+                // decoder / expression nets all see the same current driver state.
+                for (int i = 0; i < n_drivers_; ++i) {
+                    Driver& dr = drivers_[i];
+                    dr.smoothed += (dr.target - dr.smoothed) * dr.alpha;
+                    driver_feed_[i] = dr.smoothed;
+                }
                 // Pitch expression (vibrato/scoop) bends f0 for BOTH the decoder
                 // inference (nyquist-correct amplitudes) and the oscillator.
                 if (has_f0_expr_ && use_expression_) {
@@ -628,6 +707,24 @@ private:
                        : (has_cfg_loud_ceil_  ? cfg_loud_ceil_db_  : DEFAULT_LOUD_CEIL_DB);
     }
 
+    // Bind each driver's live MIDI CC from the user's driver_cc_map (a JSON
+    // object {driver_id: cc}); a driver absent from the map keeps its model
+    // suggested_cc. Called on config change and after a model load (order-free).
+    void resolve_driver_cc() {
+        nlohmann::json m;
+        if (!driver_cc_map_json_.empty()) {
+            try { m = nlohmann::json::parse(driver_cc_map_json_); }
+            catch (...) { m = nlohmann::json::object(); }
+        }
+        for (int i = 0; i < n_drivers_; ++i) {
+            int cc = drivers_[i].suggested_cc;
+            if (m.is_object() && m.contains(drivers_[i].id) &&
+                m[drivers_[i].id].is_number_integer())
+                cc = m[drivers_[i].id].get<int>();
+            drivers_[i].cc = cc;
+        }
+    }
+
     void recompute_frame_advance() {
         float fps = (block_size_ > 0)
                         ? (static_cast<float>(model_sr_) / block_size_)
@@ -637,6 +734,13 @@ private:
         // Vibrato/tremolo LFO increments in turns ([0,1)) per model frame: rate / frame_rate.
         f0_lfo_inc_      = (fps > 0.0f) ? (f0_vibrato_rate_ / fps) : 0.0f;
         tremolo_lfo_inc_ = (fps > 0.0f) ? (tremolo_rate_ / fps) : 0.0f;
+        // One-pole smoothing coefficient per driver: alpha = 1 - exp(-dt/tau),
+        // dt = one model frame, tau = smoothing_ms. Applied once per frame.
+        for (int i = 0; i < n_drivers_; ++i) {
+            float tau = drivers_[i].smoothing_ms * 0.001f;
+            drivers_[i].alpha = (tau > 1e-5f)
+                ? (1.0f - std::exp(-frame_sec_ / tau)) : 1.0f;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -764,24 +868,33 @@ private:
             int64_t sfeat[3]  = {1, 1, static_cast<int64_t>(expr_feat_dim_)};
             int64_t scache[3] = {1, 1, static_cast<int64_t>(expr_hidden_)};
             int64_t sstyle[3] = {1, 1, 2};
+            int64_t sdrv[3]   = {1, 1, static_cast<int64_t>(n_drivers_)};
+            const bool feed_driver = has_custom_drivers_ && driver_feeds_expr_;
             std::vector<Ort::Value> ins;
-            ins.reserve(3);
-            // Input order matches the graph: feat, [style,] cache_in.
+            std::vector<const char*> in_names;
+            ins.reserve(4);
+            in_names.reserve(4);
+            // Input order matches the graph: feat, [style,] [driver,] cache_in.
             ins.push_back(Ort::Value::CreateTensor<float>(
                 mem_info_, const_cast<float*>(feat), expr_feat_dim_, sfeat, 3));
+            in_names.push_back("feat");
             if (has_perf_style_expr_) {
                 perf_style_[0] = perf_px_; perf_style_[1] = perf_py_;
                 ins.push_back(Ort::Value::CreateTensor<float>(
                     mem_info_, perf_style_, 2, sstyle, 3));
+                in_names.push_back("style");
+            }
+            if (feed_driver) {
+                ins.push_back(Ort::Value::CreateTensor<float>(
+                    mem_info_, driver_feed_, n_drivers_, sdrv, 3));
+                in_names.push_back("driver");
             }
             ins.push_back(Ort::Value::CreateTensor<float>(
                 mem_info_, expr_cache_.data(), expr_cache_.size(), scache, 3));
-            const char* in_names_p[] = {"feat", "style", "cache_in"};
-            const char* in_names_n[] = {"feat", "cache_in"};
-            const char** in_names = has_perf_style_expr_ ? in_names_p : in_names_n;
+            in_names.push_back("cache_in");
             const char* out_names[] = {"loudness", "cache_out"};
             auto outs = expr_session_->Run(Ort::RunOptions{nullptr},
-                                           in_names, ins.data(), ins.size(),
+                                           in_names.data(), ins.data(), ins.size(),
                                            out_names, 2);
             if (outs.size() < 2) return false;
             loud = outs[0].GetTensorData<float>()[0];
@@ -841,24 +954,33 @@ private:
             int64_t sfeat[3]  = {1, 1, static_cast<int64_t>(f0_feat_dim_)};
             int64_t scache[3] = {1, 1, static_cast<int64_t>(f0_expr_hidden_)};
             int64_t sstyle[3] = {1, 1, 2};
+            int64_t sdrv[3]   = {1, 1, static_cast<int64_t>(n_drivers_)};
+            const bool feed_driver = has_custom_drivers_ && driver_feeds_f0_;
             std::vector<Ort::Value> ins;
-            ins.reserve(3);
-            // Input order matches the graph: feat, [style,] cache_in.
+            std::vector<const char*> in_names;
+            ins.reserve(4);
+            in_names.reserve(4);
+            // Input order matches the graph: feat, [style,] [driver,] cache_in.
             ins.push_back(Ort::Value::CreateTensor<float>(
                 mem_info_, const_cast<float*>(feat), f0_feat_dim_, sfeat, 3));
+            in_names.push_back("feat");
             if (has_perf_style_f0_) {
                 perf_style_[0] = perf_px_; perf_style_[1] = perf_py_;
                 ins.push_back(Ort::Value::CreateTensor<float>(
                     mem_info_, perf_style_, 2, sstyle, 3));
+                in_names.push_back("style");
+            }
+            if (feed_driver) {
+                ins.push_back(Ort::Value::CreateTensor<float>(
+                    mem_info_, driver_feed_, n_drivers_, sdrv, 3));
+                in_names.push_back("driver");
             }
             ins.push_back(Ort::Value::CreateTensor<float>(
                 mem_info_, f0_expr_cache_.data(), f0_expr_cache_.size(), scache, 3));
-            const char* in_names_p[] = {"feat", "style", "cache_in"};
-            const char* in_names_n[] = {"feat", "cache_in"};
-            const char** in_names = has_perf_style_f0_ ? in_names_p : in_names_n;
+            in_names.push_back("cache_in");
             const char* out_names[] = {"deviation", "cache_out"};
             auto outs = f0_expr_session_->Run(Ort::RunOptions{nullptr},
-                                              in_names, ins.data(), ins.size(),
+                                              in_names.data(), ins.data(), ins.size(),
                                               out_names, 2);
             if (outs.size() < 2) return false;
             dev = outs[0].GetTensorData<float>()[0];
@@ -889,27 +1011,37 @@ private:
             int64_t s111[3]   = {1, 1, 1};
             int64_t scache[3] = {1, 1, static_cast<int64_t>(hidden_)};
             int64_t sstyle[3] = {1, 1, 2};
+            int64_t sdrv[3]   = {1, 1, static_cast<int64_t>(n_drivers_)};
+            const bool feed_driver = has_custom_drivers_ && driver_feeds_decoder_;
 
             std::vector<Ort::Value> ins;
-            ins.reserve(4);
-            // Input order matches the graph: pitch, loudness, [style,] cache_in.
+            std::vector<const char*> in_names;
+            ins.reserve(5);
+            in_names.reserve(5);
+            // Input order matches the graph: pitch, loudness, [style,] [driver,] cache_in.
             ins.push_back(Ort::Value::CreateTensor<float>(mem_info_, &pitch_v, 1, s111, 3));
+            in_names.push_back("pitch");
             ins.push_back(Ort::Value::CreateTensor<float>(mem_info_, &loud_v, 1, s111, 3));
+            in_names.push_back("loudness");
             if (has_style_) {
                 style_[0] = style_px_; style_[1] = style_py_;
                 ins.push_back(Ort::Value::CreateTensor<float>(
                     mem_info_, style_, 2, sstyle, 3));
+                in_names.push_back("style");
+            }
+            if (feed_driver) {
+                ins.push_back(Ort::Value::CreateTensor<float>(
+                    mem_info_, driver_feed_, n_drivers_, sdrv, 3));
+                in_names.push_back("driver");
             }
             ins.push_back(Ort::Value::CreateTensor<float>(
                 mem_info_, cache_.data(), cache_.size(), scache, 3));
+            in_names.push_back("cache_in");
 
-            const char* in_names_s[] = {"pitch", "loudness", "style", "cache_in"};
-            const char* in_names_n[] = {"pitch", "loudness", "cache_in"};
-            const char** in_names = has_style_ ? in_names_s : in_names_n;
             const char* out_names[] = {"amplitudes", "noise_param", "cache_out"};
 
             auto outs = ort_session_->Run(Ort::RunOptions{nullptr},
-                                          in_names, ins.data(), ins.size(),
+                                          in_names.data(), ins.data(), ins.size(),
                                           out_names, 3);
             if (outs.size() < 3) return false;
 
@@ -963,6 +1095,9 @@ private:
         has_perf_style_ = false;
         has_perf_style_expr_ = false;
         has_perf_style_f0_ = false;
+        has_custom_drivers_ = false;
+        n_drivers_ = 0;
+        driver_feeds_decoder_ = driver_feeds_expr_ = driver_feeds_f0_ = false;
         if (dir.empty()) { DDSP_LOG("No model directory specified"); return; }
 
         std::ifstream cfg_file(dir + "/config.json");
@@ -1033,6 +1168,56 @@ private:
                 style_y_lo_ = ext["y"][0].get<float>(); style_y_hi_ = ext["y"][1].get<float>();
                 want_style_ = true;
             }
+            // Optional model-advertised custom drivers (ARRANGER_CUSTOM_DRIVER.md).
+            // Per §6 the config block is AUTHORITATIVE — the ONNX `driver` input is
+            // an overridable initializer and does NOT appear in get_inputs(), so we
+            // do NOT confirm it against the graph (unlike `style`). Absent block ⇒
+            // n_drivers_ stays 0 and the feed path never runs (legacy behaviour).
+            if (cfg.contains("custom_drivers") && cfg["custom_drivers"].is_object()) {
+                auto& cd = cfg["custom_drivers"];
+                if (cd.contains("drivers") && cd["drivers"].is_array()) {
+                    const auto& feeds = cd.value("feeds", nlohmann::json::array({"decoder"}));
+                    for (const auto& f : feeds) {
+                        if (!f.is_string()) continue;
+                        const std::string s = f.get<std::string>();
+                        if (s == "decoder")            driver_feeds_decoder_ = true;
+                        else if (s == "expression")    driver_feeds_expr_    = true;
+                        else if (s == "f0_expression") driver_feeds_f0_      = true;
+                    }
+                    int i = 0;
+                    for (const auto& dv : cd["drivers"]) {
+                        if (i >= MAX_DRIVERS) {
+                            DDSP_LOG("custom_drivers: model declares >%d drivers; "
+                                     "ignoring the rest", MAX_DRIVERS);
+                            break;
+                        }
+                        Driver& d = drivers_[i];
+                        d.id = dv.value("id", std::string("driver") + std::to_string(i + 1));
+                        float lo = 0.0f, hi = 1.0f;
+                        if (dv.contains("range") && dv["range"].is_array() &&
+                            dv["range"].size() == 2) {
+                            lo = dv["range"][0].get<float>();
+                            hi = dv["range"][1].get<float>();
+                        }
+                        d.lo = lo; d.hi = hi;
+                        d.def = std::clamp(dv.value("default", 0.5f * (lo + hi)), lo, hi);
+                        d.smoothing_ms = std::max(0.0f, dv.value("smoothing_ms", 30.0f));
+                        d.suggested_cc = dv.value("suggested_cc", 1);
+                        // Seed value state at the resting default; the control-port
+                        // value (automation/inspector) and live CC override it.
+                        d.target   = d.def;
+                        d.smoothed = d.def;
+                        d.last_ctrl = DRIVER_UNSET;    // "no control read yet"
+                        ++i;
+                    }
+                    n_drivers_ = i;
+                    has_custom_drivers_ = n_drivers_ > 0;
+                    if (!driver_feeds_decoder_ && !driver_feeds_expr_ &&
+                        !driver_feeds_f0_)
+                        driver_feeds_decoder_ = true;   // sane default
+                }
+            }
+            resolve_driver_cc();
             n_harmonic_ = std::min(n_harmonic_, MAX_HARMONICS);
             n_bands_    = std::min(n_bands_, MAX_NOISE_BANDS);
             block_size_ = std::min(block_size_, MAX_BLOCK);
@@ -1041,6 +1226,16 @@ private:
                      "loud[floor=%.2f ceil=%.2f]",
                      model_sr_, block_size_, n_harmonic_, n_bands_, hidden_, (int)want_expr_,
                      loud_floor_db_, loud_ceil_db_);
+            if (has_custom_drivers_) {
+                DDSP_LOG("Custom drivers: %d (feeds: decoder=%d expr=%d f0=%d)",
+                         n_drivers_, (int)driver_feeds_decoder_,
+                         (int)driver_feeds_expr_, (int)driver_feeds_f0_);
+                for (int i = 0; i < n_drivers_; ++i)
+                    DDSP_LOG("  driver[%d] id='%s' range=[%.3f,%.3f] default=%.3f "
+                             "smoothing=%.0fms cc=%d", i, drivers_[i].id.c_str(),
+                             drivers_[i].lo, drivers_[i].hi, drivers_[i].def,
+                             drivers_[i].smoothing_ms, drivers_[i].cc);
+            }
         } catch (const std::exception& e) {
             DDSP_LOG("Error parsing config.json: %s", e.what());
             return;
@@ -1192,6 +1387,29 @@ private:
     bool  has_perf_style_f0_    = false;     // f0 net has 'style'
     float perf_px_ = 0.0f, perf_py_ = 0.0f;  // pinned at the mean (pad dropped)
     float perf_style_[2] = {0.0f, 0.0f};
+
+    // Custom drivers (ARRANGER_CUSTOM_DRIVER.md). Model-advertised per-frame
+    // control signals fed as driver[1,1,D] in drivers[] order. Absent ⇒ inert.
+    struct Driver {
+        std::string id;
+        float lo = 0.0f, hi = 1.0f;     // trained value domain
+        float def = 0.35f;              // resting value when un-driven
+        float smoothing_ms = 30.0f;     // one-pole glide time for the control
+        int   suggested_cc = 1;         // model's CC hint (mod wheel)
+        int   cc = 1;                   // effective CC (suggested_cc or user map)
+        float target   = 0.35f;         // value the control/CC asks for
+        float smoothed = 0.35f;         // glided value actually fed this frame
+        float alpha    = 1.0f;          // per-frame smoothing coefficient
+        float last_ctrl = DRIVER_UNSET; // last control value seen (sentinel=none)
+    };
+    Driver drivers_[MAX_DRIVERS];
+    int   n_drivers_ = 0;                    // D (0 ⇒ legacy path, never fed)
+    bool  has_custom_drivers_ = false;
+    bool  driver_feeds_decoder_ = false;     // which subgraphs consume `driver`
+    bool  driver_feeds_expr_    = false;
+    bool  driver_feeds_f0_      = false;
+    float driver_feed_[MAX_DRIVERS] = {};    // smoothed values fed this frame
+    std::string driver_cc_map_json_;         // user CC overrides (config param)
 
     // Loudness mapping (raw model units). Effective values resolved by
     // resolve_loudness_calibration() from: user edit > config.json > default.

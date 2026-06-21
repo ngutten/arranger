@@ -425,6 +425,10 @@ void PluginAdapterNode::channel_pan(int channel, int pan) {
     plugin_->channel_pan(channel, pan);
 }
 
+void PluginAdapterNode::control_change(int channel, int cc, int value) {
+    plugin_->control_change(channel, cc, value);
+}
+
 void PluginAdapterNode::note_tune(int channel, int note, float semitones) {
     plugin_->note_tune(channel, note, semitones);
 }

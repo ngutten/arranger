@@ -30,7 +30,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QGroupBox, QVBoxLayout, QComboBox, QSpinBox,
+    QApplication, QGroupBox, QVBoxLayout, QComboBox, QSpinBox, QLabel,
 )
 
 from standalone.arranger_engine import AudioServer, AudioEngineConfig  # noqa: E402
@@ -215,3 +215,87 @@ def test_all_node_types_build_without_error(plugins):
         except Exception as e:  # noqa: BLE001
             failures.append(f"{t}: {type(e).__name__}: {e}")
     assert not failures, "settings builder raised for:\n  " + "\n  ".join(failures)
+
+
+# --------------------------------------------------------------------------
+# DDSP custom-driver row (ARRANGER_CUSTOM_DRIVER.md)
+# --------------------------------------------------------------------------
+# A model advertises drivers via its config.json `custom_drivers` block; the
+# inspector reads it (only config.json is needed — no onnx) and renders a
+# labelled driver row with a CC spinbox, or a greyed placeholder when absent.
+
+def _model_dir(tmp_path, custom_drivers):
+    """Write a minimal model config.json (optionally with custom_drivers) and
+    return its directory. _load_custom_drivers reads config.json only."""
+    import json as _json
+    cfg = {"sampling_rate": 16000, "block_size": 160, "n_harmonic": 100,
+           "n_bands": 65, "hidden_size": 256}
+    if custom_drivers is not None:
+        cfg["custom_drivers"] = custom_drivers
+    d = tmp_path / "model"
+    d.mkdir()
+    (d / "config.json").write_text(_json.dumps(cfg))
+    return str(d)
+
+
+_WAH_BLOCK = {"version": 1, "feeds": ["decoder"], "drivers": [
+    {"id": "wah", "label": "Wah / vowel", "description": "formant sweep",
+     "range": [0.0, 1.0], "default": 0.4, "bipolar": False,
+     "smoothing_ms": 30, "suggested_cc": 7}]}
+
+
+def _cc_spins(frame):
+    return [s for s in frame.findChildren(QSpinBox) if s.maximum() == 127]
+
+
+def test_ddsp_driver_row_present(plugins, tmp_path):
+    """A model that advertises a driver renders a labelled value control plus a
+    CC spinbox seeded from suggested_cc — and NOT an anonymous 'Driver N' port."""
+    node = GraphNode(node_id="d", node_type="builtin.ddsp", display_name="DDSP")
+    node.params["model_dir"] = _model_dir(tmp_path, _WAH_BLOCK)
+    frame = _render(node)
+
+    labels = [l.text() for l in frame.findChildren(QLabel)]
+    assert any("Wah" in t for t in labels), f"no wah driver label in {labels}"
+    assert not any(t.strip().startswith("Driver ") for t in labels), \
+        "anonymous driverN port leaked into the panel"
+    assert not any("none for this model" in t for t in labels), \
+        "greyed placeholder shown despite an advertised driver"
+
+    ccs = _cc_spins(frame)
+    assert ccs, "no CC spinbox rendered for the driver"
+    assert any(c.value() == 7 for c in ccs), \
+        f"CC spinbox not seeded from suggested_cc=7: {[c.value() for c in ccs]}"
+
+
+def test_ddsp_driver_row_greyed_when_absent(plugins, tmp_path):
+    """A model with no custom_drivers block shows a greyed placeholder and no
+    driver value/CC controls."""
+    node = GraphNode(node_id="d", node_type="builtin.ddsp", display_name="DDSP")
+    node.params["model_dir"] = _model_dir(tmp_path, None)
+    frame = _render(node)
+
+    labels = [l.text() for l in frame.findChildren(QLabel)]
+    assert any("none for this model" in t for t in labels), \
+        f"expected greyed driver placeholder, got {labels}"
+    assert not any("Wah" in t for t in labels)
+    assert not _cc_spins(frame), "CC spinbox shown for a model with no drivers"
+
+
+def test_ddsp_driver_cc_map_written(plugins, tmp_path):
+    """Editing the CC spinbox writes driver_cc_map as a JSON {id: cc} string."""
+    import json as _json
+    node = GraphNode(node_id="d", node_type="builtin.ddsp", display_name="DDSP")
+    node.params["model_dir"] = _model_dir(tmp_path, _WAH_BLOCK)
+
+    writes = {}
+    canvas = _FakeCanvas()
+    parent = QGroupBox()
+    _make_default_settings_widget(
+        node, parent, lambda nid, k, v: writes.__setitem__(k, v),
+        state=canvas._state, canvas=canvas)
+
+    cc = next(s for s in parent.findChildren(QSpinBox) if s.maximum() == 127)
+    cc.setValue(11)
+    assert "driver_cc_map" in writes, "CC edit did not write driver_cc_map"
+    assert _json.loads(writes["driver_cc_map"]) == {"wah": 11}, writes["driver_cc_map"]

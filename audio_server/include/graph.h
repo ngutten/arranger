@@ -90,6 +90,7 @@ public:
     virtual void pitch_bend(int channel, int value) {}
     virtual void channel_volume(int channel, int volume) {}
     virtual void channel_pan(int channel, int pan) {}   // pan 0..127, 64=center
+    virtual void control_change(int channel, int cc, int value) {}  // generic MIDI CC
     virtual void note_tune(int channel, int note, float semitones) {}
     /// Per-note attribute, delivered just before the matching note_on.
     /// `id` names the attribute (e.g. "attack", "excitation"); the consuming

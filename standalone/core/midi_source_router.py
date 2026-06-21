@@ -161,5 +161,8 @@ class MidiSourceRouter:
             # (Future: add CMD_PITCH_BEND to protocol.h)
             pass
         elif status == 0xB0 and len(msg) >= 3:
-            # CC — skip for now
-            pass
+            # Control change — forward so plugins can route a CC (e.g. mod
+            # wheel CC1 → a DDSP custom driver). Smoothing/routing is the
+            # plugin's job; we just deliver the raw (cc, value).
+            engine._send({"cmd": "control_change", "node_id": node_id,
+                           "channel": channel, "cc": msg[1], "value": msg[2]})

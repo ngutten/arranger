@@ -1527,6 +1527,45 @@ def _load_latent_block(node: GraphNode, x_port_id: str):
     return blk if isinstance(blk, dict) else None
 
 
+# Generic driver-port pool exposed by the DDSP plugin (builtin.ddsp). A model
+# declares how many it actually uses (and what they mean) via the config.json
+# `custom_drivers` block; these ids are the wiring targets for that metadata.
+_DRIVER_POOL_IDS = ("driver1", "driver2", "driver3", "driver4")
+
+
+def _load_custom_drivers(node: GraphNode):
+    """Return the ``custom_drivers`` block from ``<model_dir>/config.json`` as a
+    dict (with a non-empty ``drivers`` list), or ``None`` when the model doesn't
+    advertise one. Detection is config-authoritative — the ONNX ``driver`` input
+    is an overridable initializer and never appears in the graph inputs (see
+    ARRANGER_CUSTOM_DRIVER.md §4). Shares the latent-config mtime cache."""
+    mdir = str(node.params.get("model_dir", "") or "")
+    if not mdir:
+        return None
+    import os, json
+    path = os.path.join(mdir, "config.json")
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    cached = _latent_cfg_cache.get(path)
+    if cached is None or cached[0] != mtime:
+        try:
+            with open(path) as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            return None
+        _latent_cfg_cache[path] = (mtime, cfg)
+        cached = _latent_cfg_cache[path]
+    blk = cached[1].get("custom_drivers")
+    if not isinstance(blk, dict):
+        return None
+    drivers = blk.get("drivers")
+    if not isinstance(drivers, list) or not drivers:
+        return None
+    return blk
+
+
 def _make_plugin_settings_widget(node: GraphNode, desc: dict, parent, on_change: Callable, settings=None, force_single_col: bool = False, state=None):
     """Auto-generate a settings panel from a plugin descriptor.
 
@@ -1820,6 +1859,12 @@ def _make_plugin_settings_widget(node: GraphNode, desc: dict, parent, on_change:
     for p in ctrl_inputs:
         pid = p.get("id", "")
 
+        # Custom-driver pool ports are not rendered as anonymous sliders here —
+        # they get a dedicated, model-labelled driver row below (or a greyed
+        # placeholder when the model advertises none).
+        if pid in _DRIVER_POOL_IDS:
+            continue
+
         # DDSP: hide controls that are inert for the currently-loaded model, so the
         # panel doesn't show dead knobs (mirrors the loud_floor/ceil hide above).
         #   - 'attack' is clamped to a declick when an expression net drives the
@@ -1945,6 +1990,95 @@ def _make_plugin_settings_widget(node: GraphNode, desc: dict, parent, on_change:
             lbl.setStyleSheet("color: #aaa; font-size: 8px;")
             _add_row(lbl, widget)
             _ctrl_widgets[pid] = widget
+
+    # --- Custom-driver row (DDSP) ---------------------------------------
+    # A model-advertised per-frame driver (e.g. didgeridoo wah). The pool of
+    # driverN ports always exists on the DDSP node; whether a row is live or
+    # greyed depends on the loaded model's custom_drivers block. Each live
+    # driver gets a value control (automatable, wired to its driverN port) plus
+    # a CC spinbox routing a MIDI controller to it (default = model suggested_cc,
+    # or 1). Greyed placeholder when the model advertises none.
+    driver_ports = sorted(
+        (p for p in ctrl_inputs if p.get("id", "") in _DRIVER_POOL_IDS),
+        key=lambda p: p.get("id", ""))
+    if driver_ports:
+        import json as _json
+        cd = _load_custom_drivers(node)
+        if cd is None:
+            lbl = QLabel("Drivers:")
+            lbl.setStyleSheet("color: #555; font-size: 8px;")
+            placeholder = QLabel("— none for this model —")
+            placeholder.setStyleSheet(
+                "color: #555; font-size: 8px; font-style: italic;")
+            placeholder.setEnabled(False)
+            _add_row(lbl, placeholder)
+        else:
+            try:
+                _cc_map = _json.loads(node.params.get("driver_cc_map", "") or "{}")
+                if not isinstance(_cc_map, dict):
+                    _cc_map = {}
+            except (ValueError, TypeError):
+                _cc_map = {}
+            for i, dv in enumerate(cd.get("drivers", [])):
+                if i >= len(driver_ports):
+                    break  # more drivers than the port pool; plugin warns too
+                pid = driver_ports[i]["id"]
+                did = str(dv.get("id", pid))
+                rng = dv.get("range", [0.0, 1.0])
+                try:
+                    lo, hi = float(rng[0]), float(rng[1])
+                except (TypeError, ValueError, IndexError):
+                    lo, hi = 0.0, 1.0
+                default = float(dv.get("default", 0.5 * (lo + hi)))
+                sugg_cc = int(dv.get("suggested_cc", 1))
+                stored = float(node.params.get(pid, default))
+                # The plugin uses a large-negative "unset" sentinel as the port
+                # default; show the model default instead of that raw value.
+                if stored <= -1.0e8:
+                    stored = default
+
+                val = SmartFloatWidget(stored, lo, hi, parent=w)
+                val.valueChanged.connect(
+                    lambda v, k=pid: on_change(node.node_id, k, v))
+
+                cc_spin = QSpinBox()
+                cc_spin.setRange(0, 127)
+                cc_spin.setValue(int(_cc_map.get(did, sugg_cc)))
+                cc_spin.setStyleSheet(STYLE_ACTIVE)
+                cc_spin.setMaximumWidth(56)
+                cc_spin.setToolTip(
+                    f"MIDI CC that drives '{did}' live (0 = none/unrouted)")
+
+                def _cc_changed(v, did=did):
+                    # Re-read the stored map so each driver's spinbox merges into
+                    # the same object instead of clobbering siblings.
+                    try:
+                        m = _json.loads(node.params.get("driver_cc_map", "") or "{}")
+                        if not isinstance(m, dict):
+                            m = {}
+                    except (ValueError, TypeError):
+                        m = {}
+                    m[did] = int(v)
+                    on_change(node.node_id, "driver_cc_map", _json.dumps(m))
+
+                cc_spin.valueChanged.connect(_cc_changed)
+
+                cont = QWidget(w)
+                h = QHBoxLayout(cont)
+                h.setContentsMargins(0, 0, 0, 0)
+                h.setSpacing(4)
+                h.addWidget(val, 1)
+                cc_lbl = QLabel("CC")
+                cc_lbl.setStyleSheet("color: #777; font-size: 8px;")
+                h.addWidget(cc_lbl)
+                h.addWidget(cc_spin)
+
+                lbl = QLabel(_short_label(str(dv.get("label", did))) + ":")
+                lbl.setStyleSheet("color: #aaa; font-size: 8px;")
+                if dv.get("description"):
+                    lbl.setToolTip(str(dv["description"]))
+                _add_row(lbl, cont)
+                _ctrl_widgets[pid] = val
 
     def refresh_wired_ports(wired: set):
         for sym, widget in _ctrl_widgets.items():

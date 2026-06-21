@@ -182,6 +182,9 @@ public:
     void preview_note_off(const std::string& node_id, int channel, int pitch);
     // Silence all preview notes on the given source node (or all if node_id is empty).
     void preview_all_notes_off(const std::string& node_id);
+    // Live MIDI control-change injection (e.g. mod wheel → DDSP custom driver).
+    // Routed to the source node's downstream synths via control_change().
+    void preview_control_change(const std::string& node_id, int channel, int cc, int value);
 
     // -----------------------------------------------------------------------
     // Live node reconfiguration (main thread)

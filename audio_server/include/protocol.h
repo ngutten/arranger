@@ -97,6 +97,10 @@ constexpr const char* CMD_NOTE_ON       = "note_on";
 constexpr const char* CMD_NOTE_OFF      = "note_off";
 // {node_id: str (optional)} → {status}  omit node_id to silence all sources
 constexpr const char* CMD_ALL_NOTES_OFF = "all_notes_off";
+// {node_id: str, channel: int, cc: int, value: int (0-127)} → {status}
+// Live MIDI control-change injection (e.g. mod wheel → DDSP custom driver).
+// Forwarded to the node's downstream synths via Plugin::control_change().
+constexpr const char* CMD_CONTROL_CHANGE = "control_change";
 
 // -- Live node reconfiguration --
 // {node_id: str, config: {key: value, ...}} → {status}

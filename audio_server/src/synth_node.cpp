@@ -316,6 +316,11 @@ void TrackSourceNode::process(const ProcessContext& /*ctx*/,
         else          for (auto* n : downstream_) n->note_off(ch, pitch);
     }
     pending_off_.clear();
+    // Forward live CC before note-ons so a wheel position set just before a
+    // note is in effect when the note articulates.
+    for (auto& cc : pending_cc_)
+        for (auto* n : downstream_) n->control_change(cc.channel, cc.cc, cc.value);
+    pending_cc_.clear();
     for (auto& pn : pending_on_)
         for (auto* n : downstream_) n->note_on(pn.channel, pn.pitch, pn.velocity);
     pending_on_.clear();
@@ -366,6 +371,10 @@ void TrackSourceNode::preview_all_notes_off() {
     std::lock_guard<std::mutex> lk(preview_mutex_);
     pending_on_.clear();
     pending_off_.push_back({-1, -1});
+}
+void TrackSourceNode::preview_control_change(int channel, int cc, int value) {
+    std::lock_guard<std::mutex> lk(preview_mutex_);
+    pending_cc_.push_back({channel, cc, value});
 }
 
 void TrackSourceNode::push_lyric(double beat, const std::string& lyric,

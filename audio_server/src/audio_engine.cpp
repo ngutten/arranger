@@ -450,6 +450,14 @@ void AudioEngine::preview_note_off(const std::string& node_id, int channel, int 
     if (src) src->preview_note_off(channel, pitch);
 }
 
+void AudioEngine::preview_control_change(const std::string& node_id, int channel,
+                                          int cc, int value)
+{
+    Graph* g = active_graph_.load(std::memory_order_acquire);
+    auto* src = find_track_source(g, node_id);
+    if (src) src->preview_control_change(channel, cc, value);
+}
+
 void AudioEngine::preview_all_notes_off(const std::string& node_id) {
     Graph* g = active_graph_.load(std::memory_order_acquire);
     if (!node_id.empty()) {

@@ -144,6 +144,7 @@ public:
     void preview_note_on (int channel, int pitch, int velocity);
     void preview_note_off(int channel, int pitch);
     void preview_all_notes_off();  // called by all_notes_off IPC with no transport flag
+    void preview_control_change(int channel, int cc, int value);  // live MIDI CC
 
     // Lyric pre-delivery: fan out to all downstream nodes.
     void push_lyric(double beat, const std::string& lyric,
@@ -154,11 +155,13 @@ public:
 
 private:
     struct PreviewNote { int channel; int pitch; int velocity; };
+    struct PreviewCC   { int channel; int cc; int value; };
 
     std::vector<Node*>      downstream_;   // non-owning, valid for graph lifetime
     std::mutex              preview_mutex_;
     std::vector<PreviewNote> pending_on_;   // injected but not yet forwarded
     std::vector<std::pair<int,int>> pending_off_; // (channel, pitch) — -1,-1 = all
+    std::vector<PreviewCC>   pending_cc_;   // live MIDI CC, forwarded next block
 };
 
 // ---------------------------------------------------------------------------

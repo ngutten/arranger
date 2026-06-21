@@ -224,6 +224,15 @@ json ServerHandler::dispatch(const std::string& cmd, const json& req) {
         return {{"status", "ok"}};
     }
 
+    if (cmd == protocol::CMD_CONTROL_CHANGE) {
+        std::string node_id = req.value("node_id", "");
+        int channel = req.value("channel", 0);
+        int cc      = req.value("cc",      1);
+        int value   = req.value("value",   0);
+        engine_.preview_control_change(node_id, channel, cc, value);
+        return {{"status", "ok"}};
+    }
+
     // -------------------------------------------------------------------
     if (cmd == protocol::CMD_SET_NODE_CONFIG) {
         std::string node_id = req.value("node_id", "");
