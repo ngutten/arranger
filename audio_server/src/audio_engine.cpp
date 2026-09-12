@@ -794,6 +794,27 @@ std::vector<float> AudioEngine::render_offline(float tail_seconds, double durati
                     Pa_GetErrorText(stop_err));
     }
 
+    // Apply any queued parameter changes before rendering.  The live audio
+    // thread drains cmd_queue_ in process_block(), but the loop below calls
+    // graph->process() directly and never runs process_block — so without this
+    // a set_param issued before an offline render (e.g. a headless render
+    // script) would be silently dropped.  We apply SetParam here (safe: the RT
+    // stream is stopped above) and leave transport commands (Play/Stop/Seek/
+    // AllNotesOff) in the queue for the live thread, since the offline render
+    // drives its own transport via the dispatcher.
+    {
+        std::lock_guard<std::mutex> lk(cmd_mutex_);
+        std::vector<CmdEntry> keep;
+        keep.reserve(cmd_queue_.size());
+        for (auto& ce : cmd_queue_) {
+            if (ce.cmd == Cmd::SetParam)
+                graph->set_param(ce.node_id, ce.param, ce.value);
+            else
+                keep.push_back(std::move(ce));
+        }
+        cmd_queue_.swap(keep);
+    }
+
     std::vector<float> output;
     output.reserve(total_frames * 2);
 
