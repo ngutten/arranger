@@ -81,6 +81,11 @@ static std::vector<uint8_t> make_wav(const std::vector<float>& pcm_interleaved,
 // ---------------------------------------------------------------------------
 
 AudioEngine::AudioEngine(const AudioEngineConfig& cfg) : cfg_(cfg) {
+    // Headless/offline: never touch the audio hardware. render_offline() is
+    // pure DSP and needs no device; skipping Pa_Initialize avoids contention
+    // with any other process holding the device.
+    if (!cfg_.enable_audio) return;
+
     // Pa_Initialize probes all backends (ALSA, JACK, OSS, ...) and spews
     // warnings about missing/misconfigured devices to stderr. Suppress by
     // briefly redirecting stderr to /dev/null around the call.
@@ -99,10 +104,11 @@ AudioEngine::AudioEngine(const AudioEngineConfig& cfg) : cfg_(cfg) {
 
 AudioEngine::~AudioEngine() {
     close();
-    Pa_Terminate();
+    if (cfg_.enable_audio) Pa_Terminate();
 }
 
 std::string AudioEngine::open() {
+    if (!cfg_.enable_audio) return "audio disabled (headless engine)";
     if (stream_) return {};  // already open
 
     PaStreamParameters out_params;

@@ -20,6 +20,12 @@ struct AudioEngineConfig {
     float sample_rate  = 44100.0f;
     int   block_size   = 512;
     int   output_device = -1;    // -1 = default
+    // When false, the engine never touches the audio hardware: PortAudio is not
+    // initialized and no stream can be opened. Offline/headless rendering
+    // (render_offline) is pure DSP and works fully in this mode — use it for
+    // tests and headless renders so a busy audio device (another process, a
+    // browser tab) can't interfere. Live playback requires this true.
+    bool  enable_audio = true;
 };
 
 // Piecewise-constant tempo map: holds BPM at each beat position.

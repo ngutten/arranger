@@ -47,7 +47,8 @@ PYBIND11_MODULE(arranger_engine, m) {
         .def(py::init<>())
         .def_readwrite("sample_rate",   &AudioEngineConfig::sample_rate)
         .def_readwrite("block_size",    &AudioEngineConfig::block_size)
-        .def_readwrite("output_device", &AudioEngineConfig::output_device);
+        .def_readwrite("output_device", &AudioEngineConfig::output_device)
+        .def_readwrite("enable_audio",  &AudioEngineConfig::enable_audio);
 
     py::class_<ServerHandler>(m, "AudioServer")
         .def(py::init<const AudioEngineConfig&>(),
