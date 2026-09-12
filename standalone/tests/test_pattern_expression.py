@@ -264,7 +264,7 @@ def test_control_targets_instrument_node_not_track_source():
 
 
 def test_variation_inherits_parent_lanes():
-    """A variation placement inherits the parent's lanes (P4 adds transforms)."""
+    """A variation placement with no transform inherits the parent's lanes."""
     from standalone.ops.variations import create_variation
     s, t, pat = _ramp_state()
     var = create_variation(s, pat.id)
@@ -274,6 +274,40 @@ def test_variation_inherits_parent_lanes():
     ev = _expr_events(_build_server_schedule(s), f'track_{t.id}')
     # Parent placement (beats 0-4) + variation placement (beats 8-12).
     assert any(e['beat'] >= 8.0 for e in ev), 'variation did not inherit lanes'
+
+
+def test_variation_transform_scales_and_shifts_lane():
+    """A variation's per-lane transform (gain/offset/shift) is applied to the
+    parent's lane; parent shape propagates, variation scales/shifts it."""
+    from standalone.ops.variations import (
+        create_variation, resolve_placement_expression)
+    s, t, pat = _ramp_state(points=[[0.0, 0.4], [4.0, 0.4]])  # flat 0.4 wheel
+    var = create_variation(s, pat.id)
+    var.expression = {'expression': {'gain': 2.0}}  # 0.4 -> 0.8
+    pl = Placement(id=s.new_id(), track_id=t.id, pattern_id=var.id,
+                   time=0.0, is_variation=True)
+    lanes = resolve_placement_expression(s, pl)
+    assert all(abs(v - 0.8) < 1e-6 for _, v in lanes['expression']['points'])
+    # parent is untouched
+    assert all(abs(v - 0.4) < 1e-6 for _, v in pat.expression['expression']['points'])
+
+    # shift moves coup markers in time
+    pat.expression['coup_trigger'] = {'kind': 'events', 'events': [[1.0, 0.9]]}
+    var.expression['coup_trigger'] = {'shift': 0.5}
+    lanes = resolve_placement_expression(s, pl)
+    assert lanes['coup_trigger']['events'] == [[1.5, 0.9]]
+
+
+def test_variation_gain_clamps_to_unit_range():
+    from standalone.ops.variations import (
+        create_variation, resolve_placement_expression)
+    s, t, pat = _ramp_state(points=[[0.0, 0.6], [4.0, 0.6]])
+    var = create_variation(s, pat.id)
+    var.expression = {'expression': {'gain': 3.0}}  # 0.6*3=1.8 -> clamp 1.0
+    pl = Placement(id=s.new_id(), track_id=t.id, pattern_id=var.id,
+                   time=0.0, is_variation=True)
+    lanes = resolve_placement_expression(s, pl)
+    assert all(abs(v - 1.0) < 1e-6 for _, v in lanes['expression']['points'])
 
 
 # --------------------------------------------------------------------------

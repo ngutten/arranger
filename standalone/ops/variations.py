@@ -212,14 +212,54 @@ def resolve_placement_notes(state, pl):
         return (pat.notes, pat.length, pat.key, pat.scale)
 
 
+def apply_lane_transform(lane, xf, length):
+    """Apply a variation's per-lane TRANSFORM to a parent lane dict, returning a
+    NEW resolved lane (parent left untouched).
+
+    A transform is ``{gain, offset, shift}`` (any subset): value' = clamp(
+    value*gain + offset, 0, 1); time' = time + shift (beats).  ``xf`` None means
+    inherit the parent unchanged; ``{"override": <lane>}`` replaces it wholesale
+    (the escape hatch).  This is the continuous sibling of the note variation
+    diff — the parent's SHAPE still propagates; the variation scales/shifts it.
+    Works for both 'curve' (points) and 'events' (markers) lanes; kind and
+    min/max are preserved.  Events shifted outside [0, length] are dropped.
+    """
+    if not xf:
+        return copy.deepcopy(lane)
+    if 'override' in xf:
+        return copy.deepcopy(xf['override'])
+    gain = float(xf.get('gain', 1.0))
+    offset = float(xf.get('offset', 0.0))
+    shift = float(xf.get('shift', 0.0))
+
+    def _v(v):
+        return min(1.0, max(0.0, v * gain + offset))
+
+    out = {'kind': lane.get('kind', 'curve')}
+    for k in ('min', 'max'):
+        if k in lane:
+            out[k] = lane[k]
+    if out['kind'] == 'events':
+        evs = []
+        for e in lane.get('events', []):
+            b = float(e[0]) + shift
+            if 0.0 <= b <= length:
+                evs.append([b, _v(float(e[1]) if len(e) > 1 else 1.0)])
+        out['events'] = evs
+    else:
+        out['points'] = [[float(p[0]) + shift, _v(float(p[1]))]
+                         for p in lane.get('points', [])]
+    return out
+
+
 def resolve_placement_expression(state, pl) -> dict:
     """Returns the resolved expression-lane dict for a placement.
 
     Expression lanes live on the Pattern (the expression sidecar; see
-    design_docs/expression-sidecar.md).  For a variation placement we resolve
-    against the parent pattern's lanes for now — the variation TRANSFORM-diff
-    (gain/offset/shift of lanes) is a later phase (P4); until then a variation
-    inherits its parent's expression unchanged.  Returns {} when there is no
+    design_docs/expression-sidecar.md).  For a variation placement, the
+    variation's per-lane TRANSFORM (gain/offset/shift, or a wholesale override)
+    is applied to the parent's lanes so the parent's gesture SHAPE still
+    propagates while the variation scales/shifts it.  Returns {} when there is no
     pattern/variation or no expression.
     """
     if pl.is_variation:
@@ -229,7 +269,16 @@ def resolve_placement_expression(state, pl) -> dict:
         pat = state.find_pattern(var.parent_id)
         if not pat:
             return {}
-        return dict(getattr(pat, 'expression', {}) or {})
+        parent = dict(getattr(pat, 'expression', {}) or {})
+        xforms = dict(getattr(var, 'expression', {}) or {})
+        length = pat.length
+        result = {name: apply_lane_transform(lane, xforms.get(name), length)
+                  for name, lane in parent.items()}
+        # Variation-only lanes exist only as a wholesale override (no parent).
+        for name, xf in xforms.items():
+            if name not in result and isinstance(xf, dict) and 'override' in xf:
+                result[name] = copy.deepcopy(xf['override'])
+        return result
     else:
         pat = state.find_pattern(pl.pattern_id)
         if not pat:

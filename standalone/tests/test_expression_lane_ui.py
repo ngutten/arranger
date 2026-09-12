@@ -252,6 +252,60 @@ def test_tier2_range_spinbox_updates_existing_lane(qapp):
     assert 'expression_edit' in fired
 
 
+def _make_variation_roll(lane_data='expr:curve:expression',
+                         expression=None):
+    from standalone.ops.variations import create_variation
+    if expression is None:
+        expression = {'expression': {'kind': 'curve',
+                                     'points': [[0.0, 0.3], [4.0, 0.9]]}}
+    pr, s, pat = _make_roll([], lane_data=lane_data, expression=expression)
+    var = create_variation(s, pat.id)
+    s.sel_variation = var.id
+    pr.refresh()
+    # reselect the lane so the toolbar picks variation mode
+    idx = pr.lane_cb.findData(lane_data)
+    pr.lane_cb.setCurrentIndex(idx)
+    pr._on_lane_change(idx)
+    return pr, s, pat, var
+
+
+def test_variation_shows_transform_controls_not_range(qapp):
+    pr, s, pat, var = _make_variation_roll('expr:curve:bow_position',
+        expression={'bow_position': {'kind': 'curve', 'min': 0.11, 'max': 0.20,
+                                     'points': [[0.0, 0.5]]}})
+    assert pr._is_variation_mode()
+    # transform spinboxes shown, min/max hidden
+    assert pr.expr_gain_sb.isVisibleTo(pr)
+    assert pr.expr_shift_sb.isVisibleTo(pr)
+    assert not pr.expr_min_sb.isVisibleTo(pr)
+    # identity defaults
+    assert pr.expr_gain_sb.value() == pytest.approx(1.0)
+    assert pr.expr_shift_sb.value() == pytest.approx(0.0)
+
+
+def test_variation_transform_spinbox_writes_diff(qapp):
+    pr, s, pat, var = _make_variation_roll()
+    fired = []
+    s.on_change(lambda src: fired.append(src))
+    pr.expr_gain_sb.setValue(1.5)
+    assert var.expression.get('expression', {}).get('gain') == pytest.approx(1.5)
+    assert 'expression_edit' in fired
+    # editing points is disabled in variation mode (transform-only)
+    ew = pr.expr_widget
+    n_before = len(pat.expression['expression']['points'])
+    _press(ew, int(2.0 * pr.BW), 20)
+    _release(ew, int(2.0 * pr.BW), 20)
+    assert len(pat.expression['expression']['points']) == n_before
+
+
+def test_variation_identity_transform_is_dropped(qapp):
+    pr, s, pat, var = _make_variation_roll()
+    pr.expr_gain_sb.setValue(1.5)
+    assert 'expression' in var.expression
+    pr.expr_gain_sb.setValue(1.0)  # back to identity
+    assert 'expression' not in var.expression  # clean inherit again
+
+
 if __name__ == "__main__":
     app = QApplication.instance() or QApplication([])
     test_dropdown_offers_expression_lane(app)

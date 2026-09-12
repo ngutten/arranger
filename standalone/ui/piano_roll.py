@@ -369,6 +369,29 @@ class PianoRoll(QFrame):
             w.setVisible(False)
             hdr_layout.addWidget(w)
 
+        # Variation transform controls: a variation diffs an expression lane by
+        # gain (×), offset (+) and shift (beats) of the parent's gesture, rather
+        # than redrawing it — so parent edits still propagate. Shown only when a
+        # variation is open with an expression lane active.
+        self._expr_xform_widgets = []
+        def _mk_xf(label, lo, hi, step, dec):
+            lbl = QLabel(label)
+            sb = QDoubleSpinBox()
+            sb.setDecimals(dec)
+            sb.setRange(lo, hi)
+            sb.setSingleStep(step)
+            sb.setMaximumWidth(66)
+            sb.valueChanged.connect(lambda v: self._on_expr_transform_change())
+            for w in (lbl, sb):
+                w.setVisible(False)
+                hdr_layout.addWidget(w)
+                self._expr_xform_widgets.append(w)
+            return sb
+        self.expr_gain_sb = _mk_xf('×', 0.0, 4.0, 0.05, 2)
+        self.expr_gain_sb.setValue(1.0)
+        self.expr_offset_sb = _mk_xf('+', -1.0, 1.0, 0.05, 2)
+        self.expr_shift_sb = _mk_xf('shift', -16.0, 16.0, 0.25, 2)
+
         # MIDI record button
         self.rec_btn = QPushButton('Rec')
         self.rec_btn.setCheckable(True)
@@ -571,6 +594,43 @@ class PianoRoll(QFrame):
         if hasattr(self, 'expr_widget'):
             self.expr_widget.update()
 
+    def _active_variation(self):
+        return self.state.find_variation(self.state.sel_variation) \
+            if self._is_variation_mode() else None
+
+    def _load_expr_transform(self):
+        """Load the gain/offset/shift spinboxes from the active variation's
+        stored transform for this lane (defaults = identity: ×1, +0, shift 0)."""
+        var = self._active_variation()
+        xf = (var.expression.get(self._active_expr_lane)
+              if var else None) or {}
+        vals = ((self.expr_gain_sb, xf.get('gain', 1.0)),
+                (self.expr_offset_sb, xf.get('offset', 0.0)),
+                (self.expr_shift_sb, xf.get('shift', 0.0)))
+        for sb, v in vals:
+            sb.blockSignals(True)
+            sb.setValue(float(v))
+            sb.blockSignals(False)
+
+    def _on_expr_transform_change(self):
+        """Spinbox edit → write the variation's per-lane transform (dropping it
+        when back to identity so an untouched lane stays a clean inherit)."""
+        var = self._active_variation()
+        if not var:
+            return
+        g, o, sh = (self.expr_gain_sb.value(), self.expr_offset_sb.value(),
+                    self.expr_shift_sb.value())
+        if abs(g - 1.0) < 1e-9 and abs(o) < 1e-9 and abs(sh) < 1e-9:
+            var.expression.pop(self._active_expr_lane, None)
+        else:
+            xf = dict(var.expression.get(self._active_expr_lane) or {})
+            if 'override' not in xf:  # don't clobber a wholesale override
+                xf['gain'], xf['offset'], xf['shift'] = g, o, sh
+                var.expression[self._active_expr_lane] = xf
+        self.state.notify('expression_edit')
+        if hasattr(self, 'expr_widget'):
+            self.expr_widget.update()
+
     def _on_lane_change(self, _idx):
         self._active_lane = self.lane_cb.currentData() or 'velocity'
         self._active_attr_decl = getattr(self, '_lane_attrs', {}).get(self._active_lane)
@@ -579,19 +639,34 @@ class PianoRoll(QFrame):
             if len(parts) == 3:
                 self._active_expr_kind = parts[1]
                 self._active_expr_lane = parts[2]
-        ranged = self._ranged_expr_active()
-        if ranged:
-            self._load_expr_range()
-        else:
-            self._active_expr_range = (0.0, 1.0)
-        for w in (self.expr_min_lbl, self.expr_min_sb,
-                  self.expr_max_lbl, self.expr_max_sb):
-            w.setVisible(ranged)
+        self._sync_expr_controls()
         self._update_lane_widgets()
         if hasattr(self, 'vel_widget'):
             self.vel_widget.update()
         if hasattr(self, 'expr_widget'):
             self.expr_widget.update()
+
+    def _sync_expr_controls(self):
+        """Show/populate the right expression toolbar controls for the current
+        lane + mode: min/max on a base Tier-2 lane, gain/offset/shift when a
+        variation is open.  Called on lane change AND on refresh (entering
+        variation mode doesn't re-fire the lane dropdown)."""
+        if not hasattr(self, 'expr_min_sb'):
+            return
+        variation = self._is_variation_mode()
+        show_xform = self._is_expr_lane() and variation
+        ranged = self._ranged_expr_active() and not variation
+        if ranged:
+            self._load_expr_range()
+        else:
+            self._active_expr_range = (0.0, 1.0)
+        if show_xform:
+            self._load_expr_transform()
+        for w in (self.expr_min_lbl, self.expr_min_sb,
+                  self.expr_max_lbl, self.expr_max_sb):
+            w.setVisible(ranged)
+        for w in self._expr_xform_widgets:
+            w.setVisible(show_xform)
 
     def _set_tool(self, tool):
         self.state.tool = tool
@@ -756,6 +831,7 @@ class PianoRoll(QFrame):
 
         self._update_tool_buttons()
         self._refresh_lane_options()
+        self._sync_expr_controls()  # base↔variation may have changed the mode
 
         # Keep the snap dropdown in sync with state (e.g. after project load)
         self.snap_cb.blockSignals(True)
@@ -2974,39 +3050,66 @@ class ExpressionLaneWidget(QWidget):
             return
         length = pat.length or 1.0
         variation = self.parent_roll._is_variation_mode()
-        lane = pat.expression.get(self._lane_name())
-        items = (lane or {}).get(self._items_key()) or []
-
-        editable = not variation
         painter.setFont(QFont('Segoe UI', 7))
-        if self._kind() == 'events':
-            self._paint_events(painter, items, length, editable)
+
+        curve = (self._kind() == 'curve')
+        if variation:
+            # Two passes: the parent lane as a dim ghost, the resolved
+            # (transformed) lane solid on top.  Edited via the toolbar
+            # gain/offset/shift controls, not by dragging points here.
+            from ..ops.variations import apply_lane_transform
+            var = self.parent_roll.state.find_variation(
+                self.parent_roll.state.sel_variation)
+            parent_lane = pat.expression.get(self._lane_name())
+            xf = var.expression.get(self._lane_name()) if var else None
+            resolved = None
+            if parent_lane is not None:
+                resolved = apply_lane_transform(parent_lane, xf, length)
+            elif isinstance(xf, dict) and 'override' in xf:
+                resolved = xf['override']
+            if parent_lane is not None:
+                self._paint_lane(painter, parent_lane, length, curve,
+                                 color='#4a4a66', width=1, handles=False)
+            if resolved is not None:
+                self._paint_lane(painter, resolved, length, curve,
+                                 color=('#ff5d73' if not curve else '#00c4b0'),
+                                 width=2, handles=False)
         else:
-            self._paint_curve(painter, items, length, editable)
+            lane = pat.expression.get(self._lane_name()) or {}
+            self._paint_lane(painter, lane, length, curve,
+                             color=('#ff5d73' if not curve else '#00f5d4'),
+                             width=2, handles=True)
 
         label = self._lane_name()
         if variation:
-            painter.setPen(QColor('#6a6a8a'))
-            painter.drawText(6, 13, f'{label} (parent — edit on base pattern)')
+            painter.setPen(QColor('#8a8ab0'))
+            painter.drawText(6, 13, f'{label}  (variation — gain/shift transform)')
         else:
             painter.setPen(QColor('#55557a'))
             painter.drawText(6, 13, label)
         # Range readout for Tier-2 lanes (the curve's 0..1 maps to [min,max]).
         from ..core.expression_lanes import is_ranged_lane
-        if self._kind() == 'curve' and is_ranged_lane(self._lane_name()):
+        if curve and is_ranged_lane(self._lane_name()):
             lo, hi = getattr(self.parent_roll, '_active_expr_range', (0.0, 1.0))
             painter.setPen(QColor('#55557a'))
             painter.drawText(self.width() - 52, self.PAD + 4, f'{hi:.3g}')
             painter.drawText(self.width() - 52, self._value_to_y(0.0) - 2, f'{lo:.3g}')
 
-    def _paint_curve(self, painter, points, length, editable):
-        color = '#00f5d4' if editable else '#6a6a8a'
+    def _paint_lane(self, painter, lane, length, curve, color, width, handles):
+        if curve:
+            self._paint_curve(painter, lane.get('points') or [], length,
+                              color, width, handles)
+        else:
+            self._paint_events(painter, lane.get('events') or [], length,
+                               color, handles)
+
+    def _paint_curve(self, painter, points, length, color, width, handles):
         if points:
             cps = sorted([(float(p[0]), float(p[1]), 'linear') for p in points],
                          key=lambda t: t[0])
             steps = max(32, int(length * 16))
             prev = None
-            painter.setPen(QPen(QColor(color), 2 if editable else 1))
+            painter.setPen(QPen(QColor(color), width))
             for i in range(steps + 1):
                 t = i / steps * length
                 v = interpolate_curve(cps, t, length, 0.0)
@@ -3014,7 +3117,7 @@ class ExpressionLaneWidget(QWidget):
                 if prev is not None:
                     painter.drawLine(prev[0], prev[1], xx, yy)
                 prev = (xx, yy)
-        if editable:
+        if handles:
             for idx, p in enumerate(points):
                 px, py = self._beat_to_x(p[0]), self._value_to_y(p[1])
                 if self._drag_idx == idx:
@@ -3027,18 +3130,17 @@ class ExpressionLaneWidget(QWidget):
                 painter.setBrush(c)
                 painter.drawEllipse(px - s, py - s, s * 2, s * 2)
 
-    def _paint_events(self, painter, events, length, editable):
-        base_col = '#ff5d73' if editable else '#7a5a66'  # coup = warm/percussive
+    def _paint_events(self, painter, events, length, color, handles):
         y0 = self._value_to_y(0.0)
         for idx, p in enumerate(events):
             px = self._beat_to_x(p[0])
             py = self._value_to_y(p[1])
-            if editable and self._drag_idx == idx:
+            if handles and self._drag_idx == idx:
                 col = QColor('#fee440')
-            elif editable and self._hover_idx == idx:
+            elif handles and self._hover_idx == idx:
                 col = QColor('#ffa1ad')
             else:
-                col = QColor(base_col)
+                col = QColor(color)
             painter.setPen(QPen(col, 2))
             painter.drawLine(px, y0, px, py)          # the stem (height=strength)
             painter.setPen(QPen(QColor('#000'), 1))
