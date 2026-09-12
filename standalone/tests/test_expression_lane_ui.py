@@ -206,6 +206,52 @@ def test_curve_and_coup_lanes_coexist_on_one_pattern(qapp):
     assert pat.expression['expression']['points'] == [[0.0, 0.3], [4.0, 0.9]]
 
 
+def test_tier2_lane_offered_with_range_spinboxes(qapp):
+    pr, s, pat = _make_roll([], lane_data='expr:curve:bow_position',
+                            expression={})
+    assert pr.lane_cb.findData('expr:curve:bow_position') >= 0
+    assert pr._ranged_expr_active()
+    # default range comes from the registry
+    assert pr._active_expr_range == (0.11, 0.20)
+    assert pr.expr_min_sb.isVisibleTo(pr) and pr.expr_max_sb.isVisibleTo(pr)
+    assert pr.expr_min_sb.value() == pytest.approx(0.11, abs=1e-6)
+    assert pr.expr_max_sb.value() == pytest.approx(0.20, abs=1e-6)
+
+
+def test_tier2_expression_lane_has_no_range_ui(qapp):
+    pr, s, pat = _make_roll([[0.0, 0.5]], lane_data='expr:curve:expression')
+    assert not pr._ranged_expr_active()
+    assert not pr.expr_min_sb.isVisibleTo(pr)
+
+
+def test_tier2_added_point_stores_range_on_lane(qapp):
+    pr, s, pat = _make_roll([], lane_data='expr:curve:bow_position',
+                            expression={})
+    ew = pr.expr_widget
+    x = int(2.0 * pr.BW)
+    _press(ew, x, 20)
+    _release(ew, x, 20)
+    lane = pat.expression['bow_position']
+    assert lane['kind'] == 'curve'
+    assert lane['min'] == pytest.approx(0.11, abs=1e-6)
+    assert lane['max'] == pytest.approx(0.20, abs=1e-6)
+    assert len(lane['points']) == 1
+
+
+def test_tier2_range_spinbox_updates_existing_lane(qapp):
+    pr, s, pat = _make_roll(
+        [], lane_data='expr:curve:bow_position',
+        expression={'bow_position': {'kind': 'curve', 'min': 0.11, 'max': 0.20,
+                                     'points': [[0.0, 0.5]]}})
+    # switching to the lane should load its stored range
+    assert pr._active_expr_range == (0.11, 0.20)
+    fired = []
+    s.on_change(lambda src: fired.append(src))
+    pr.expr_max_sb.setValue(0.30)
+    assert pat.expression['bow_position']['max'] == pytest.approx(0.30, abs=1e-6)
+    assert 'expression_edit' in fired
+
+
 if __name__ == "__main__":
     app = QApplication.instance() or QApplication([])
     test_dropdown_offers_expression_lane(app)

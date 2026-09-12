@@ -186,6 +186,29 @@ def test_event_lane_repeats_with_placement():
     assert on_beats == pytest.approx([1.0, 5.0])  # rep 0 and rep 1 (offset +4)
 
 
+def test_curve_lane_scales_to_min_max_range():
+    """A Tier-2 curve lane carries a musical range; the normalised 0..1 curve is
+    scaled into [min,max] at emit (so bow_position sweeps ~0.11..0.20, not 0..1)."""
+    s = AppState()
+    s.bpm = 120.0
+    t = Track(id=s.new_id(), name='HG', channel=0)
+    s.tracks.append(t)
+    pat = Pattern(id=s.new_id(), name='P', length=4.0,
+                  notes=[Note(pitch=55, start=0.0, duration=4.0)], color='#fff',
+                  expression={'bow_position': {'kind': 'curve', 'min': 0.11,
+                                               'max': 0.20,
+                                               'points': [[0.0, 0.0], [4.0, 1.0]]}})
+    s.patterns.append(pat)
+    s.placements.append(Placement(id=s.new_id(), track_id=t.id,
+                                  pattern_id=pat.id, time=0.0))
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}', port_id='bow_position')
+    vals = [e['value'] for e in ev]
+    assert min(vals) == pytest.approx(0.11, abs=1e-3)
+    assert max(vals) == pytest.approx(0.20, abs=1e-3)
+    # a lane with no min/max still spans 0..1 (Tier-1 'expression' unchanged)
+    assert all(0.11 - 1e-6 <= v <= 0.20 + 1e-6 for v in vals)
+
+
 def test_arbitrary_lane_name_is_emitted_verbatim():
     """Portability: any lane name is emitted; the synth ignores unknown ports."""
     s = AppState()

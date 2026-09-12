@@ -352,10 +352,16 @@ def _build_server_schedule(state) -> list[dict]:
                              pt[2] if len(pt) > 2 else 'linear')
                             for pt in pts
                         ]
+                        # Curve values are normalised [0,1]; scale into the
+                        # lane's musical range [min,max] (absent = 0..1, so the
+                        # Tier-1 'expression' wheel is unchanged).
+                        lo = float(lane.get('min', 0.0))
+                        hi = float(lane.get('max', 1.0))
                         num_samples = max(16, int(pat_length * 16))
                         for i in range(num_samples + 1):
                             lt = (i / num_samples) * pat_length if num_samples > 0 else 0.0
-                            val = _interp_expr(curve_points, lt, pat_length, 0.0)
+                            norm = _interp_expr(curve_points, lt, pat_length, 0.0)
+                            val = lo + norm * (hi - lo)
                             events.append({
                                 "beat": offset + lt, "type": "control",
                                 "node_id": tgt_node, "port_id": lane_name,

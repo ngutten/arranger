@@ -5,7 +5,7 @@ import math
 
 from PySide6.QtWidgets import (QFrame, QWidget, QScrollArea, QLabel, QPushButton,
                                 QComboBox, QSlider, QVBoxLayout, QHBoxLayout,
-                                QLineEdit, QMenu)
+                                QLineEdit, QMenu, QDoubleSpinBox)
 from PySide6.QtCore import Qt, QRect, QPoint, QPointF, QRectF
 from PySide6.QtGui import (QPainter, QColor, QPen, QBrush, QFont, QKeyEvent,
                             QPainterPath, QCursor, QAction, QActionGroup)
@@ -80,6 +80,9 @@ class PianoRoll(QFrame):
         # coups).
         self._active_expr_lane = 'expression'
         self._active_expr_kind = 'curve'
+        # (min, max) the active curve lane's normalised 0..1 is scaled into at
+        # emit; the Tier-1 wheel is inherently 0..1, Tier-2 lanes carry a range.
+        self._active_expr_range = (0.0, 1.0)
 
         # MIDI recording state
         self._rec_midi_in = None       # rtmidi.MidiIn instance while armed/recording
@@ -344,6 +347,28 @@ class PianoRoll(QFrame):
         self.lane_cb.currentIndexChanged.connect(self._on_lane_change)
         hdr_layout.addWidget(self.lane_cb)
 
+        # Range spinboxes for a Tier-2 expression lane (e.g. Bow Position): the
+        # normalised 0..1 curve is scaled into [min,max] at emit.  Shown only
+        # when a ranged expression lane is active.
+        self.expr_min_lbl = QLabel('min')
+        self.expr_min_sb = QDoubleSpinBox()
+        self.expr_min_sb.setDecimals(3)
+        self.expr_min_sb.setRange(-100.0, 100.0)
+        self.expr_min_sb.setSingleStep(0.01)
+        self.expr_min_sb.setMaximumWidth(70)
+        self.expr_min_sb.valueChanged.connect(lambda v: self._on_expr_range_change())
+        self.expr_max_lbl = QLabel('max')
+        self.expr_max_sb = QDoubleSpinBox()
+        self.expr_max_sb.setDecimals(3)
+        self.expr_max_sb.setRange(-100.0, 100.0)
+        self.expr_max_sb.setSingleStep(0.01)
+        self.expr_max_sb.setMaximumWidth(70)
+        self.expr_max_sb.valueChanged.connect(lambda v: self._on_expr_range_change())
+        for w in (self.expr_min_lbl, self.expr_min_sb,
+                  self.expr_max_lbl, self.expr_max_sb):
+            w.setVisible(False)
+            hdr_layout.addWidget(w)
+
         # MIDI record button
         self.rec_btn = QPushButton('Rec')
         self.rec_btn.setCheckable(True)
@@ -483,6 +508,11 @@ class PianoRoll(QFrame):
         # the synth's coup_trigger input.  Levels are the wrong tool for an
         # impulse, so coups get their own event lane.
         cb.addItem('✦ Coup', 'expr:events:coup_trigger')
+        # Tier-2 secondary vocab: continuous lanes → a synth control port, each
+        # with an editable musical range (see core/expression_lanes.py).
+        from ..core.expression_lanes import STANDARD_CURVE_LANES
+        for d in STANDARD_CURVE_LANES:
+            cb.addItem(d['display'], f"expr:curve:{d['key']}")
         # Restore selection if still present
         want = self._active_lane
         idx = cb.findData(want)
@@ -506,6 +536,41 @@ class PianoRoll(QFrame):
         if hasattr(self, 'vel_widget'):
             self.vel_widget.setVisible(not expr)
 
+    def _ranged_expr_active(self):
+        """True when a Tier-2 curve lane (with an editable min/max) is active."""
+        from ..core.expression_lanes import is_ranged_lane
+        return (self._is_expr_lane() and self._active_expr_kind == 'curve'
+                and is_ranged_lane(self._active_expr_lane))
+
+    def _load_expr_range(self):
+        """Set _active_expr_range + the spinboxes from the active lane's stored
+        min/max (if the lane exists) or the registry default."""
+        from ..core.expression_lanes import default_range
+        lo, hi = default_range(self._active_expr_lane)
+        pat = self._get_edit_pattern()
+        lane = pat.expression.get(self._active_expr_lane) if pat else None
+        if lane is not None:
+            lo = float(lane.get('min', lo))
+            hi = float(lane.get('max', hi))
+        self._active_expr_range = (lo, hi)
+        for sb, val in ((self.expr_min_sb, lo), (self.expr_max_sb, hi)):
+            sb.blockSignals(True)
+            sb.setValue(val)
+            sb.blockSignals(False)
+
+    def _on_expr_range_change(self):
+        """Spinbox edit → update the active lane's range (and its stored dict if
+        the lane already exists) and rebuild playback."""
+        lo, hi = self.expr_min_sb.value(), self.expr_max_sb.value()
+        self._active_expr_range = (lo, hi)
+        pat = self._get_edit_pattern()
+        lane = pat.expression.get(self._active_expr_lane) if pat else None
+        if lane is not None:
+            lane['min'], lane['max'] = lo, hi
+            self.state.notify('expression_edit')
+        if hasattr(self, 'expr_widget'):
+            self.expr_widget.update()
+
     def _on_lane_change(self, _idx):
         self._active_lane = self.lane_cb.currentData() or 'velocity'
         self._active_attr_decl = getattr(self, '_lane_attrs', {}).get(self._active_lane)
@@ -514,6 +579,14 @@ class PianoRoll(QFrame):
             if len(parts) == 3:
                 self._active_expr_kind = parts[1]
                 self._active_expr_lane = parts[2]
+        ranged = self._ranged_expr_active()
+        if ranged:
+            self._load_expr_range()
+        else:
+            self._active_expr_range = (0.0, 1.0)
+        for w in (self.expr_min_lbl, self.expr_min_sb,
+                  self.expr_max_lbl, self.expr_max_sb):
+            w.setVisible(ranged)
         self._update_lane_widgets()
         if hasattr(self, 'vel_widget'):
             self.vel_widget.update()
@@ -2766,6 +2839,12 @@ class ExpressionLaneWidget(QWidget):
             if not create:
                 return None
             lane = {'kind': self._kind()}
+            # Tier-2 curve lanes carry their (editable) musical range, seeded
+            # from the toolbar spinboxes so the 0..1 curve scales correctly.
+            from ..core.expression_lanes import is_ranged_lane
+            if self._kind() == 'curve' and is_ranged_lane(self._lane_name()):
+                lo, hi = getattr(self.parent_roll, '_active_expr_range', (0.0, 1.0))
+                lane['min'], lane['max'] = lo, hi
             pat.expression[self._lane_name()] = lane
         return lane.setdefault(self._items_key(), [])
 
@@ -2912,6 +2991,13 @@ class ExpressionLaneWidget(QWidget):
         else:
             painter.setPen(QColor('#55557a'))
             painter.drawText(6, 13, label)
+        # Range readout for Tier-2 lanes (the curve's 0..1 maps to [min,max]).
+        from ..core.expression_lanes import is_ranged_lane
+        if self._kind() == 'curve' and is_ranged_lane(self._lane_name()):
+            lo, hi = getattr(self.parent_roll, '_active_expr_range', (0.0, 1.0))
+            painter.setPen(QColor('#55557a'))
+            painter.drawText(self.width() - 52, self.PAD + 4, f'{hi:.3g}')
+            painter.drawText(self.width() - 52, self._value_to_y(0.0) - 2, f'{lo:.3g}')
 
     def _paint_curve(self, painter, points, length, editable):
         color = '#00f5d4' if editable else '#6a6a8a'
