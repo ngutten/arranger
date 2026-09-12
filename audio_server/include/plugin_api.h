@@ -180,6 +180,28 @@ inline ConfigParam standard_attr_remap_param() {
     return cp;
 }
 
+/// The standard "expression" control input: the ONE universal continuous
+/// expression lane (Tier 1).  Every expressive synth maps it to its PRIMARY
+/// continuous control — wind->breath, bowed->bow/wheel speed, didge->loudness.
+/// Neutral 1.0 when unconnected so note-driven playback is unchanged; a
+/// connected control source (or a pattern expression lane) drives it 0..1 over
+/// time.  Synths should read the per-sample control buffer when present for
+/// smooth gestures.  See design_docs/expression-sidecar.md.
+inline PortDescriptor standard_expression_input() {
+    PortDescriptor p;
+    p.id            = "expression";
+    p.display_name  = "Expression";
+    p.doc           = "Universal continuous expression (0=none .. 1=full). Drives "
+                      "the instrument's primary dynamic control; 1.0 when unconnected.";
+    p.type          = PluginPortType::Control;
+    p.role          = PortRole::Input;
+    p.hint          = ControlHint::Continuous;
+    p.default_value = 1.0f;
+    p.min_value     = 0.0f;
+    p.max_value     = 1.0f;
+    return p;
+}
+
 struct PluginDescriptor {
     std::string   id;
     std::string   display_name;

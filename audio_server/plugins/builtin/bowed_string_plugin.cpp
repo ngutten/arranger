@@ -201,6 +201,11 @@ public:
             { "audio_out", "Audio Out", "Stereo audio output.",
               PluginPortType::AudioStereo, PortRole::Output },
 
+            // Tier-1 universal expression -> the WHEEL: drives bow velocity and
+            // dynamics continuously. Neutral 1.0 unconnected (note-driven play
+            // unchanged); connect a control source / pattern lane to crank it.
+            standard_expression_input(),
+
             // --- Primary controls (visible on canvas) ---
             { "gain", "Gain", "Output level.",
               PluginPortType::Control, PortRole::Input,
@@ -412,6 +417,10 @@ public:
         const float glide      = std::clamp(ctrl("glide", 0.05f), 0.0f, 1.0f);
         const bool  lugre      = ctrl("friction_mode", 1.0f) > 0.5f;
 
+        // Tier-1 expression = the wheel. Read per-sample when a control source
+        // is connected (smooth crank gestures); neutral 1.0 when unconnected.
+        auto* expr_buf = buffers.control.get("expression");
+
         vm_.begin_block(N);
 
         // Bow-table slope from force: heavier force -> smaller slope -> wider
@@ -477,7 +486,16 @@ public:
                     e.vib_phase -= 2.0f * static_cast<float>(M_PI);
                 float vib   = vib_depth * std::sin(e.vib_phase);
                 float scr   = noise_amt * xorshift_float(e.rng);
-                float bowv  = e.bow * bow_speed * (1.0f + vib) + scr * e.bow;
+
+                // Wheel throttle: expression drives bow velocity (and dynamics
+                // below). Per-sample when connected, else the neutral 1.0.
+                float expr = expr_buf
+                    ? ((expr_buf->samples && expr_buf->samples_written)
+                        ? expr_buf->samples[i] : expr_buf->value)
+                    : 1.0f;
+                expr = std::clamp(expr, 0.0f, 1.0f);
+
+                float bowv  = (e.bow * bow_speed * (1.0f + vib) + scr * e.bow) * expr;
 
                 // --- String tuning: split the period at the bow point ---
                 float p  = VoiceManager<BowExt>::interpolated_pitch(v, i, N);
@@ -538,6 +556,10 @@ public:
 
                 // Onset click: inject a short decaying noise burst into the
                 // string (excites all modes → a sharp attack transient).
+                // Deliberately NOT gated by expression, so note onsets stay
+                // audible at low crank — this lets the sustained drone drift
+                // under the melody with the wheel while the melody's attacks
+                // still speak. (A more literal wheel would gate this too.)
                 e.click *= click_decay;
                 float ck = e.click * xorshift_float(e.rng);
 
@@ -585,7 +607,7 @@ public:
 
                 float sig  = tone + bed;
 
-                float sample = sig * amp * gain * e.vel_gain;
+                float sample = sig * amp * gain * e.vel_gain * (0.2f + 0.8f * expr);
                 L[i] += sample * gl;
                 if (out->right) R[i] += sample * gr;
             }
