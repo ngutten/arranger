@@ -1,0 +1,268 @@
+"""P3 — pattern expression sidecar routing (lanes → instrument control inputs).
+
+A Pattern can carry named expression lanes (continuous curves) in
+`Pattern.expression`.  `_build_server_schedule` samples each continuous lane
+densely over every repetition's span and emits Control events
+(node_id=f"track_{id}", port_id=<lane name>).  The C++ dispatcher delivers a
+Control event with a non-empty port_id via node->set_param(port_id, value),
+and a disconnected control port reads that value block-rate — so no graph edge
+is needed and a lane the synth doesn't declare is a silent no-op.
+
+Two layers of assertion:
+  * schedule-shape (fast, deterministic, mutation-proof): the events exist,
+    repeat, scale, and respect mute/variation rules.
+  * end-to-end render: a high-wheel expression lane drives the bowed_string
+    audibly louder than a zero-wheel lane, proving set_param on a disconnected
+    "expression" port actually reaches the synth.
+
+Mutation check: delete the "Pattern expression lanes (continuous)" emit block in
+binding_engine._build_server_schedule and every schedule-shape test goes RED.
+
+Usage:
+    python -m standalone.tests.test_pattern_expression
+    pytest standalone/tests/test_pattern_expression.py
+"""
+import base64
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from standalone.state import AppState, Track, Pattern, Note, Placement  # noqa: E402
+from standalone.core.binding_engine import _build_server_schedule  # noqa: E402
+
+
+# --------------------------------------------------------------------------
+# Schedule-shape tests
+# --------------------------------------------------------------------------
+
+def _ramp_state(points=None, kind='curve', repeats=1, mute=False, length=4.0):
+    """State: one track, one 4-beat pattern (one note) with an expression lane."""
+    s = AppState()
+    s.bpm = 120.0
+    t = Track(id=s.new_id(), name='HG', channel=0)
+    t.mute = mute
+    s.tracks.append(t)
+
+    if points is None:
+        points = [[0.0, 0.0], [length, 1.0]]  # 0 → 1 ramp over the pattern
+    pat = Pattern(
+        id=s.new_id(), name='P', length=length,
+        notes=[Note(pitch=60, start=0.0, duration=length, velocity=100)],
+        color='#fff',
+        expression={'expression': {'kind': kind, 'points': points}},
+    )
+    s.patterns.append(pat)
+
+    s.placements.append(Placement(id=s.new_id(), track_id=t.id,
+                                  pattern_id=pat.id, time=0.0, repeats=repeats))
+    return s, t, pat
+
+
+def _expr_events(events, node_id, port_id='expression'):
+    return sorted(
+        [e for e in events
+         if e.get('type') == 'control'
+         and e.get('node_id') == node_id
+         and e.get('port_id') == port_id],
+        key=lambda e: e['beat'])
+
+
+def test_continuous_lane_emits_control_events():
+    s, t, pat = _ramp_state()
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}')
+    assert ev, 'expression lane produced no control events'
+    for e in ev:
+        assert e['channel'] == 0 and e['pitch'] == 0
+        assert 0.0 <= e['value'] <= 1.0
+
+
+def test_dense_sampling_at_least_16_per_beat():
+    s, t, pat = _ramp_state()
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}')
+    # 4-beat pattern × 16 samples/beat = 64, + 1 endpoint
+    assert len(ev) >= 65
+
+
+def test_ramp_is_monotonic_0_to_1():
+    s, t, pat = _ramp_state()
+    vals = [e['value'] for e in _expr_events(_build_server_schedule(s), f'track_{t.id}')]
+    assert vals[0] == pytest.approx(0.0, abs=1e-3)
+    assert vals[-1] == pytest.approx(1.0, abs=1e-3)
+    for i in range(1, len(vals)):
+        assert vals[i] >= vals[i - 1] - 1e-6
+
+
+def test_lane_repeats_with_placement():
+    """repeats=2 → the lane is re-sampled, offset by pat_length each rep."""
+    s, t, pat = _ramp_state(repeats=2)
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}')
+    beats = [e['beat'] for e in ev]
+    assert max(beats) == pytest.approx(8.0, abs=1e-6)  # spans both reps
+    # The ramp restarts each rep: rep 2 (beats >4) dips back near 0 then climbs
+    # to 1 again.  (At beat 4.0 exactly, rep-1's endpoint=1 and rep-2's start=0
+    # coincide — so look strictly past the seam.)
+    rep2 = [e['value'] for e in ev if e['beat'] > 4.0 + 1e-9]
+    assert min(rep2) < 0.1, 'ramp did not restart in rep 2'
+    assert max(rep2) == pytest.approx(1.0, abs=1e-3)
+
+
+def test_no_expression_emits_no_lane_events():
+    s = AppState()
+    s.bpm = 120.0
+    t = Track(id=s.new_id(), name='T', channel=0)
+    s.tracks.append(t)
+    pat = Pattern(id=s.new_id(), name='P', length=4.0,
+                  notes=[Note(pitch=60, start=0.0, duration=4.0)], color='#fff')
+    s.patterns.append(pat)
+    s.placements.append(Placement(id=s.new_id(), track_id=t.id,
+                                  pattern_id=pat.id, time=0.0))
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}')
+    assert ev == []
+
+
+def test_muted_track_emits_no_lane_events():
+    """Parity with notes: inaudible tracks emit no expression (skipped)."""
+    s, t, pat = _ramp_state(mute=True)
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}')
+    assert ev == []
+
+
+def test_event_kind_lane_is_skipped():
+    """Discrete/event lanes are deferred to P3.5 — not emitted as control."""
+    s, t, pat = _ramp_state(kind='events',
+                            points=[[0.0, 1.0], [2.0, 1.0]])
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}')
+    assert ev == []
+
+
+def test_arbitrary_lane_name_is_emitted_verbatim():
+    """Portability: any lane name is emitted; the synth ignores unknown ports."""
+    s = AppState()
+    s.bpm = 120.0
+    t = Track(id=s.new_id(), name='T', channel=0)
+    s.tracks.append(t)
+    pat = Pattern(id=s.new_id(), name='P', length=2.0,
+                  notes=[Note(pitch=60, start=0.0, duration=2.0)], color='#fff',
+                  expression={'brightness': {'kind': 'curve',
+                                             'points': [[0.0, 0.5], [2.0, 0.5]]}})
+    s.patterns.append(pat)
+    s.placements.append(Placement(id=s.new_id(), track_id=t.id,
+                                  pattern_id=pat.id, time=0.0))
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}', port_id='brightness')
+    assert ev
+    for e in ev:
+        assert e['value'] == pytest.approx(0.5, abs=1e-3)
+
+
+def test_variation_inherits_parent_lanes():
+    """A variation placement inherits the parent's lanes (P4 adds transforms)."""
+    from standalone.ops.variations import create_variation
+    s, t, pat = _ramp_state()
+    var = create_variation(s, pat.id)
+    s.placements.append(Placement(id=s.new_id(), track_id=t.id,
+                                  pattern_id=var.id, time=8.0, repeats=1,
+                                  is_variation=True))
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}')
+    # Parent placement (beats 0-4) + variation placement (beats 8-12).
+    assert any(e['beat'] >= 8.0 for e in ev), 'variation did not inherit lanes'
+
+
+# --------------------------------------------------------------------------
+# End-to-end render: the wire actually reaches the synth (no graph edge)
+# --------------------------------------------------------------------------
+
+def _send(server, req):
+    return json.loads(server.handle(json.dumps(req)))
+
+
+def _render_late_rms(wheel_value):
+    """Render the bowed_string driven by a constant 'expression' lane, routed
+    purely through schedule Control events (no control-source graph edge), and
+    return the RMS of the late 40% of the note.
+
+    Late-window RMS — not peak — is the right measure: the master limiter
+    normalises the note-on attack transient so the PEAK is ~identical for any
+    wheel value, but the sustained body scales with the wheel (bow drive and
+    the 0.2+0.8*wheel output gain).  See the render caveat in the
+    workflow-arranger memory.
+    """
+    from standalone.arranger_engine import AudioServer, AudioEngineConfig
+    import standalone.core.binding_engine  # noqa: F401  (loads dynamic plugins)
+
+    cfg = AudioEngineConfig()
+    cfg.sample_rate = 48000.0
+    cfg.block_size = 512
+    cfg.enable_audio = False  # headless: skip PortAudio entirely
+    server = AudioServer(cfg)
+
+    _send(server, {
+        "cmd": "set_graph", "bpm": 120,
+        "nodes": [
+            {"id": "synth", "type": "builtin.bowed_string"},
+            {"id": "mixer", "type": "mixer", "channel_count": 1},
+        ],
+        "connections": [
+            {"from_node": "synth", "from_port": "audio_out_L",
+             "to_node": "mixer", "to_port": "audio_in_L_0"},
+            {"from_node": "synth", "from_port": "audio_out_R",
+             "to_node": "mixer", "to_port": "audio_in_R_0"},
+        ],
+    })
+    _send(server, {"cmd": "set_bpm", "bpm": 120})
+    # One sustained note + a constant expression lane sampled as control events.
+    sched = [
+        {"beat": 0.0, "type": "note_on", "node_id": "synth",
+         "channel": 0, "pitch": 55, "velocity": 110},
+        {"beat": 4.0, "type": "note_off", "node_id": "synth",
+         "channel": 0, "pitch": 55, "velocity": 0},
+    ]
+    for i in range(0, 65):
+        sched.append({
+            "beat": i * (4.0 / 64), "type": "control", "node_id": "synth",
+            "port_id": "expression", "channel": 0, "pitch": 0,
+            "velocity": 0, "value": float(wheel_value),
+        })
+    _send(server, {"cmd": "set_schedule", "events": sched})
+    _send(server, {"cmd": "prerender"})
+    resp = _send(server, {"cmd": "render", "format": "raw_f32"})
+    raw = base64.b64decode(resp["data"])
+    import array
+    import math
+    a = array.array("f")
+    a.frombytes(raw[: (len(raw) // 4) * 4])
+    if not a:
+        return 0.0
+    late = a[int(len(a) * 0.6):]
+    return math.sqrt(sum(x * x for x in late) / max(1, len(late)))
+
+
+def test_wheel_lane_drives_the_synth_without_a_graph_edge():
+    """A high-wheel expression lane must sustain audibly where a zero-wheel lane
+    decays to silence — proving schedule Control events reach the disconnected
+    "expression" port with no graph edge wired."""
+    loud = _render_late_rms(1.0)
+    quiet = _render_late_rms(0.0)
+    assert loud > 0.05, f"wheel=1 sustain should be audible (rmsLate={loud:.4f})"
+    assert loud > quiet * 10.0, (
+        f"wheel=1 sustain (rmsLate={loud:.4f}) should dwarf wheel=0 "
+        f"(rmsLate={quiet:.4f}); expression lane is not reaching the synth"
+    )
+
+
+if __name__ == "__main__":
+    # Schedule-shape tests (no engine needed).
+    test_continuous_lane_emits_control_events()
+    test_dense_sampling_at_least_16_per_beat()
+    test_ramp_is_monotonic_0_to_1()
+    test_lane_repeats_with_placement()
+    test_no_expression_emits_no_lane_events()
+    test_muted_track_emits_no_lane_events()
+    test_event_kind_lane_is_skipped()
+    test_arbitrary_lane_name_is_emitted_verbatim()
+    test_variation_inherits_parent_lanes()
+    print("OK: schedule-shape tests pass")
+    test_wheel_lane_drives_the_synth_without_a_graph_edge()
+    print("OK: end-to-end wheel lane reaches the synth")

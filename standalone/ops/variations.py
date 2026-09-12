@@ -212,6 +212,31 @@ def resolve_placement_notes(state, pl):
         return (pat.notes, pat.length, pat.key, pat.scale)
 
 
+def resolve_placement_expression(state, pl) -> dict:
+    """Returns the resolved expression-lane dict for a placement.
+
+    Expression lanes live on the Pattern (the expression sidecar; see
+    design_docs/expression-sidecar.md).  For a variation placement we resolve
+    against the parent pattern's lanes for now — the variation TRANSFORM-diff
+    (gain/offset/shift of lanes) is a later phase (P4); until then a variation
+    inherits its parent's expression unchanged.  Returns {} when there is no
+    pattern/variation or no expression.
+    """
+    if pl.is_variation:
+        var = state.find_variation(pl.pattern_id)
+        if not var:
+            return {}
+        pat = state.find_pattern(var.parent_id)
+        if not pat:
+            return {}
+        return dict(getattr(pat, 'expression', {}) or {})
+    else:
+        pat = state.find_pattern(pl.pattern_id)
+        if not pat:
+            return {}
+        return dict(getattr(pat, 'expression', {}) or {})
+
+
 # ---------------------------------------------------------------------------
 # Create / flatten / delete
 # ---------------------------------------------------------------------------

@@ -187,7 +187,8 @@ def _build_server_schedule(state) -> list[dict]:
             "velocity": 0, "value": value,
         })
 
-    from ..ops.variations import resolve_placement_notes
+    from ..ops.variations import resolve_placement_notes, resolve_placement_expression
+    from ..core.curve_utils import interpolate_curve as _interp_expr
 
     # --- Melodic tracks ---
     # Solo overrides mute: if any track (melodic OR beat) is soloed, only
@@ -231,6 +232,10 @@ def _build_server_schedule(state) -> list[dict]:
             continue
 
         transpose = state.compute_transpose(pl)
+        # Pattern expression sidecar: continuous lanes carried on the pattern,
+        # resolved here so they repeat/vary WITH the placement.  Discrete/event
+        # lanes are a later phase (P3.5).  See design_docs/expression-sidecar.md.
+        expr_lanes = resolve_placement_expression(state, pl)
         reps = pl.repeats or 1
         for rep in range(reps):
             offset = pl.time + rep * pat_length
@@ -276,6 +281,39 @@ def _build_server_schedule(state) -> list[dict]:
                             "node_id": node_id, "channel": ch,
                             "pitch": p, "velocity": 0, "value": te.value,
                         })
+
+            # --- Pattern expression lanes (continuous) ---
+            # Sampled densely over this repetition's span and delivered as
+            # set_param control events on the track node (port_id = lane name).
+            # The synth reads the matching control input block-rate (e.g.
+            # bowed_string "expression" = wheel speed); a lane the synth doesn't
+            # declare is a silent set_param no-op, so patterns stay portable.
+            # No graph edge is needed: set_param on a disconnected control port
+            # is read directly (plugin_adapter.cpp).  16 samples/beat mirrors the
+            # automation-curve sampler below; the synth's own slew smooths it.
+            for lane_name, lane in expr_lanes.items():
+                if not isinstance(lane, dict):
+                    continue
+                if lane.get('kind', 'curve') != 'curve':
+                    continue  # discrete/event lanes: P3.5
+                pts = lane.get('points') or []
+                if not pts:
+                    continue
+                curve_points = [
+                    (float(pt[0]), float(pt[1]),
+                     pt[2] if len(pt) > 2 else 'linear')
+                    for pt in pts
+                ]
+                num_samples = max(16, int(pat_length * 16))
+                for i in range(num_samples + 1):
+                    lt = (i / num_samples) * pat_length if num_samples > 0 else 0.0
+                    val = _interp_expr(curve_points, lt, pat_length, 0.0)
+                    events.append({
+                        "beat": offset + lt, "type": "control",
+                        "node_id": node_id, "port_id": lane_name,
+                        "channel": 0, "pitch": 0, "velocity": 0,
+                        "value": float(val),
+                    })
 
     # --- Beat tracks ---
     for bp in state.beat_placements:
