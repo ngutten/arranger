@@ -118,6 +118,13 @@ struct BowExt {
     // Per-note multiplier on the bow-attack time (from the "attack" attr).
     float attack_mul = 1.0f;
 
+    // Velocity-derived output gain.  A bowed string self-normalizes (the
+    // Helmholtz limit-cycle amplitude is set by bow force/speed + the loop, not
+    // by strike energy), so note velocity barely moves the steady level on its
+    // own; map it to an explicit output gain (and a small brightness nudge) to
+    // restore dynamics.
+    float vel_gain = 1.0f;
+
     // Hysteretic stick/slip state.  A Schmitt-trigger memory band gives the bow
     // "stick-phase memory" (holds a clean single stick→slip cycle instead of
     // multiple-slipping) while keeping the injection bounded like the static
@@ -334,6 +341,9 @@ public:
 
         // Onset click amplitude (velocity-scaled): the reversal transient.
         e.click = 1.8f * (0.5f + 0.5f * v->velocity);
+
+        // Velocity -> output dynamics (self-normalizing string needs this).
+        e.vel_gain = 0.22f + 0.78f * v->velocity;
 
         e.rng = 13337u ^ (static_cast<uint32_t>(pitch) * 2654435761u)
                        ^ (static_cast<uint32_t>(velocity) * 40503u);
@@ -575,7 +585,7 @@ public:
 
                 float sig  = tone + bed;
 
-                float sample = sig * amp * gain;
+                float sample = sig * amp * gain * e.vel_gain;
                 L[i] += sample * gl;
                 if (out->right) R[i] += sample * gr;
             }
