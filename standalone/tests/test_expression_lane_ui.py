@@ -1,0 +1,162 @@
+"""P5 — piano-roll expression-lane editor (ExpressionLaneWidget).
+
+The Lane dropdown gains a '✦ Expression' entry; picking it swaps the bottom
+velocity strip for a continuous curve editor bound to Pattern.expression[lane].
+Left-click adds a breakpoint (grabbed for click-drag), drag moves it, right-click
+deletes it, and each gesture persists once via state.notify('expression_edit') —
+the source the P3 engine wire and the undo stack both key on.  In variation mode
+the strip is read-only (per-variation expression transforms are a later phase).
+
+These tests drive the widget's data path directly (no grid paint) through a stub
+host, so they fail if add/delete, the single-notify-per-edit contract, the
+variation read-only guard, or the lane visibility toggle regress.
+
+Run: QT_QPA_PLATFORM=offscreen python -m pytest standalone/tests/test_expression_lane_ui.py
+"""
+import os
+import sys
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import pytest
+
+pytest.importorskip("PySide6")
+from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtGui import QMouseEvent  # noqa: E402
+
+from standalone.state import AppState, Track, Pattern, Note  # noqa: E402
+import standalone.core.binding_engine  # noqa: F401,E402  (loads plugins → lane opts)
+from standalone.ui.piano_roll import PianoRoll  # noqa: E402
+
+
+class _StubApp:
+    """Minimal host: a real AppState + no-op callbacks for the toolbar wiring."""
+    def __init__(self):
+        self.state = AppState()
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    return QApplication.instance() or QApplication([])
+
+
+def _make_roll(points):
+    host = _StubApp()
+    s = host.state
+    s.bpm = 120.0
+    t = Track(id=s.new_id(), name='HG', channel=0)
+    s.tracks.append(t)
+    pat = Pattern(id=s.new_id(), name='Drone', length=4.0,
+                  notes=[Note(pitch=55, start=0.0, duration=4.0, velocity=100)],
+                  color='#8a2be2',
+                  expression={'expression': {'kind': 'curve', 'points': points}})
+    s.patterns.append(pat)
+    s.sel_pat = pat.id
+    s.sel_variation = None
+
+    pr = PianoRoll(None, host)
+    pr.resize(900, 500)
+    pr.expr_widget.resize(820, 50)
+    idx = pr.lane_cb.findData('expr:expression')
+    pr.lane_cb.setCurrentIndex(idx)
+    pr._on_lane_change(idx)
+    return pr, s, pat
+
+
+def _points(pat):
+    return (pat.expression.get('expression') or {}).get('points') or []
+
+
+def _press(w, x, y, btn=Qt.LeftButton):
+    w.mousePressEvent(QMouseEvent(QMouseEvent.Type.MouseButtonPress,
+                                  QPoint(x, y), btn, btn, Qt.NoModifier))
+
+
+def _release(w, x, y, btn=Qt.LeftButton):
+    w.mouseReleaseEvent(QMouseEvent(QMouseEvent.Type.MouseButtonRelease,
+                                    QPoint(x, y), btn, btn, Qt.NoModifier))
+
+
+def test_dropdown_offers_expression_lane(qapp):
+    pr, s, pat = _make_roll([[0.0, 0.2], [4.0, 0.8]])
+    assert pr.lane_cb.findData('expr:expression') >= 0
+    assert pr._is_expr_lane()
+    # Toggle: expression strip replaces the velocity strip.
+    assert pr.expr_widget.isVisibleTo(pr)
+    assert not pr.vel_widget.isVisibleTo(pr)
+
+
+def test_lane_switch_toggles_strips(qapp):
+    pr, s, pat = _make_roll([[0.0, 0.2], [4.0, 0.8]])
+    vi = pr.lane_cb.findData('velocity')
+    pr.lane_cb.setCurrentIndex(vi)
+    pr._on_lane_change(vi)
+    assert not pr._is_expr_lane()
+    assert pr.vel_widget.isVisibleTo(pr)
+    assert not pr.expr_widget.isVisibleTo(pr)
+
+
+def test_click_adds_breakpoint_and_notifies_once(qapp):
+    pr, s, pat = _make_roll([[0.0, 0.2], [4.0, 0.8]])
+    fired = []
+    s.on_change(lambda src: fired.append(src))
+    ew = pr.expr_widget
+    x = int(2.0 * pr.BW)
+    _press(ew, x, 25)
+    _release(ew, x, 25)
+    pts = _points(pat)
+    assert len(pts) == 3
+    beats = [round(p[0], 3) for p in pts]
+    assert beats == sorted(beats)  # kept sorted by beat
+    assert 2.0 in beats
+    assert fired == ['expression_edit']  # exactly one persist per add
+
+
+def test_right_click_deletes_breakpoint(qapp):
+    pr, s, pat = _make_roll([[0.0, 0.2], [2.0, 0.5], [4.0, 0.8]])
+    ew = pr.expr_widget
+    # Delete the middle point at its actual screen position.
+    x = int(2.0 * pr.BW)
+    y = ew._value_to_y(0.5)
+    _press(ew, x, y, Qt.RightButton)
+    beats = [round(p[0], 3) for p in _points(pat)]
+    assert 2.0 not in beats
+    assert len(beats) == 2
+
+
+def test_variation_mode_is_read_only(qapp):
+    pr, s, pat = _make_roll([[0.0, 0.2], [4.0, 0.8]])
+    pr._is_variation_mode = lambda: True  # force variation mode
+    before = len(_points(pat))
+    ew = pr.expr_widget
+    _press(ew, int(1.0 * pr.BW), 25)
+    _release(ew, int(1.0 * pr.BW), 25)
+    assert len(_points(pat)) == before  # no edit while a variation is open
+
+
+def test_added_value_reflects_click_height(qapp):
+    pr, s, pat = _make_roll([[0.0, 0.2], [4.0, 0.8]])
+    ew = pr.expr_widget
+    x = int(1.0 * pr.BW)
+    y_top = ew._value_to_y(0.9)
+    _press(ew, x, y_top)
+    _release(ew, x, y_top)
+    added = [p for p in _points(pat) if round(p[0], 3) == 1.0][0]
+    assert added[1] == pytest.approx(0.9, abs=0.05)
+
+
+if __name__ == "__main__":
+    app = QApplication.instance() or QApplication([])
+    test_dropdown_offers_expression_lane(app)
+    test_lane_switch_toggles_strips(app)
+    test_click_adds_breakpoint_and_notifies_once(app)
+    test_right_click_deletes_breakpoint(app)
+    test_variation_mode_is_read_only(app)
+    test_added_value_reflects_click_height(app)
+    print("OK: expression-lane UI behaviour")

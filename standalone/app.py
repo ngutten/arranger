@@ -88,6 +88,8 @@ class App(QMainWindow):
             'placement_added', 'beat_placement_added',
             'note_edit', 'note_add',  # Piano roll edits
             'piano_roll_edit', 'beat_grid_edit',
+            'expression_edit',  # Pattern expression-lane curve edits
+
             'track_deleted', 'beat_track_deleted',
             'ts', 'cut_placements', 'paste_placements', 'delete_placements',
             # Automation undo triggers

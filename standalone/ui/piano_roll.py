@@ -74,6 +74,9 @@ class PianoRoll(QFrame):
         # the current signal graph (see _refresh_lane_options).
         self._active_lane = 'velocity'
         self._active_attr_decl = None  # decl dict for the active attr lane, if any
+        # Active continuous expression lane when _active_lane is 'expr:<name>'
+        # (the pattern-carried curve editor; see ExpressionLaneWidget).
+        self._active_expr_lane = 'expression'
 
         # MIDI recording state
         self._rec_midi_in = None       # rtmidi.MidiIn instance while armed/recording
@@ -384,12 +387,19 @@ class PianoRoll(QFrame):
         # This keeps it outside the horizontal alignment of the keys
         self.vel_widget = VelocityWidget(self)
         self.vel_widget.setFixedHeight(50)
-        
+        # Continuous expression-curve lane — an alternative bottom strip shown
+        # when an 'expr:<lane>' entry is picked in the Lane dropdown.  Shares
+        # the strip's slot with the velocity lane (only one visible at a time).
+        self.expr_widget = ExpressionLaneWidget(self)
+        self.expr_widget.setFixedHeight(50)
+        self.expr_widget.setVisible(False)
+
         # Add a small left margin to the velocity lane to align it with the grid,
         # skipping the 44px width of the piano keys.
         vel_layout_wrapper = QHBoxLayout()
-        vel_layout_wrapper.setContentsMargins(44, 0, 0, 0) 
+        vel_layout_wrapper.setContentsMargins(44, 0, 0, 0)
         vel_layout_wrapper.addWidget(self.vel_widget)
+        vel_layout_wrapper.addWidget(self.expr_widget)
         layout.addLayout(vel_layout_wrapper)
 
         # Sync scrolling (Grid -> Keys, Grid -> Velocity)
@@ -402,6 +412,9 @@ class PianoRoll(QFrame):
         self.scroll_area.horizontalScrollBar().valueChanged.connect(
             self.vel_widget.update
         )
+        self.scroll_area.horizontalScrollBar().valueChanged.connect(
+            self.expr_widget.update
+        )
         # When the grid's horizontal scrollbar appears/disappears, its vertical
         # viewport changes by the scrollbar height. Pad the keys widget to match
         # so both vertical scrollbars share the same range and stay aligned.
@@ -411,6 +424,7 @@ class PianoRoll(QFrame):
 
         self.setFocusPolicy(Qt.StrongFocus)
         self._refresh_lane_options()
+        self._update_lane_widgets()
 
     def _on_note_len(self, text):
         self.state.note_len = text
@@ -458,6 +472,10 @@ class PianoRoll(QFrame):
         cb.addItem('Velocity', 'velocity')
         for a in attrs:
             cb.addItem(a.get('display_name', a['id']), a['id'])
+        # Tier-1 universal expression lane — a continuous curve carried on the
+        # pattern (Pattern.expression).  Always offered; a synth that doesn't
+        # consume 'expression' simply ignores it (the routing is a no-op).
+        cb.addItem('✦ Expression', 'expr:expression')
         # Restore selection if still present
         want = self._active_lane
         idx = cb.findData(want)
@@ -469,11 +487,28 @@ class PianoRoll(QFrame):
         self._active_attr_decl = self._lane_attrs.get(self._active_lane)
         cb.blockSignals(False)
 
+    def _is_expr_lane(self):
+        return str(self._active_lane).startswith('expr:')
+
+    def _update_lane_widgets(self):
+        """Show the expression-curve strip or the velocity/attr strip — only
+        one of the two bottom lanes is visible, depending on the active lane."""
+        expr = self._is_expr_lane()
+        if hasattr(self, 'expr_widget'):
+            self.expr_widget.setVisible(expr)
+        if hasattr(self, 'vel_widget'):
+            self.vel_widget.setVisible(not expr)
+
     def _on_lane_change(self, _idx):
         self._active_lane = self.lane_cb.currentData() or 'velocity'
         self._active_attr_decl = getattr(self, '_lane_attrs', {}).get(self._active_lane)
+        if self._is_expr_lane():
+            self._active_expr_lane = self._active_lane.split(':', 1)[1]
+        self._update_lane_widgets()
         if hasattr(self, 'vel_widget'):
             self.vel_widget.update()
+        if hasattr(self, 'expr_widget'):
+            self.expr_widget.update()
 
     def _set_tool(self, tool):
         self.state.tool = tool
@@ -2663,5 +2698,217 @@ class VelocityWidget(QWidget):
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(col)
                 painter.drawRect(int(x), int(48 - h), int(bw), int(h))
+
+
+class ExpressionLaneWidget(QWidget):
+    """Bottom lane (alternative to VelocityWidget): edits a continuous
+    expression curve carried on the pattern itself (Pattern.expression[lane]).
+
+    Unlike the velocity/attr lane — per-note bars — this is a free breakpoint
+    curve spanning the whole pattern: the continuous sibling of NoteAttr, and
+    the thing the P3 engine wire routes to a synth's 'expression' control (e.g.
+    the hurdy-gurdy wheel).  Shown when an 'expr:<lane>' entry is picked in the
+    Lane dropdown.  Left-drag a handle to move it, left-click empty space to add
+    one, right-click a handle to delete it.  Edits fire state.notify(
+    'expression_edit') so playback rebuilds.  Values are normalised [0,1] and
+    map directly to the control input (no min/max scaling).
+
+    In variation mode the parent pattern's curve is shown read-only — per-
+    variation expression transforms are a later phase, so only base patterns are
+    editable here.
+    """
+
+    PAD = 9  # vertical padding so handles at value 0 / 1 aren't clipped
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent_roll = parent
+        self.setMouseTracking(True)
+        self._drag_idx = None
+        self._hover_idx = None
+
+    # -- data / geometry -------------------------------------------------
+
+    def _lane_name(self):
+        return getattr(self.parent_roll, '_active_expr_lane', 'expression')
+
+    def _lane_points(self, create=False):
+        """The active lane's [beat, value] list on the edited pattern, or None.
+
+        With create=True, materialises the lane dict so the first click can add
+        a point.  Never creates in variation mode (edits go to base patterns).
+        """
+        pat = self.parent_roll._get_edit_pattern()
+        if not pat:
+            return None
+        lane = pat.expression.get(self._lane_name())
+        if lane is None:
+            if not create:
+                return None
+            lane = {'kind': 'curve', 'points': []}
+            pat.expression[self._lane_name()] = lane
+        return lane.setdefault('points', [])
+
+    def _usable(self):
+        return max(1, self.height() - 2 * self.PAD)
+
+    def _value_to_y(self, v):
+        v = max(0.0, min(1.0, v))
+        return int(self.PAD + (1.0 - v) * self._usable())
+
+    def _y_to_value(self, y):
+        return max(0.0, min(1.0, 1.0 - (y - self.PAD) / self._usable()))
+
+    def _scroll_off(self):
+        return self.parent_roll.scroll_area.horizontalScrollBar().value()
+
+    def _beat_to_x(self, beat):
+        return int(beat * self.parent_roll.BW - self._scroll_off())
+
+    def _x_to_beat(self, x):
+        return (x + self._scroll_off()) / self.parent_roll.BW
+
+    def _editable(self):
+        return not self.parent_roll._is_variation_mode()
+
+    def _find_handle(self, x, y, pts):
+        thresh, best = 10, None
+        bd = thresh
+        for i, p in enumerate(pts):
+            px, py = self._beat_to_x(p[0]), self._value_to_y(p[1])
+            d = ((x - px) ** 2 + (y - py) ** 2) ** 0.5
+            if d <= bd:
+                bd, best = d, i
+        return best
+
+    # -- input -----------------------------------------------------------
+
+    def mousePressEvent(self, event):
+        if not self._editable():
+            return
+        x, y = event.pos().x(), event.pos().y()
+        if event.button() == Qt.RightButton:
+            pts = self._lane_points()
+            if pts:
+                idx = self._find_handle(x, y, pts)
+                if idx is not None:
+                    pts.pop(idx)
+                    self._commit()
+            return
+        if event.button() != Qt.LeftButton:
+            return
+        pts = self._lane_points(create=True)
+        if pts is None:
+            return
+        idx = self._find_handle(x, y, pts)
+        if idx is None:
+            # Add a point and grab it for immediate click-drag placement.  The
+            # edit is persisted once on release (mutate-live, commit-on-release),
+            # so a plain click and a click-drag each fire exactly one notify.
+            pat = self.parent_roll._get_edit_pattern()
+            beat = max(0.0, self.parent_roll._snap(self._x_to_beat(x)))
+            if pat:
+                beat = min(beat, pat.length)
+            pts.append([beat, self._y_to_value(y)])
+            pts.sort(key=lambda p: p[0])
+            idx = next((i for i, p in enumerate(pts) if p[0] == beat), len(pts) - 1)
+        self._drag_idx = idx
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        x, y = event.pos().x(), event.pos().y()
+        pts = self._lane_points()
+        if pts is None:
+            return
+        if self._drag_idx is not None and self._editable():
+            if 0 <= self._drag_idx < len(pts):
+                pat = self.parent_roll._get_edit_pattern()
+                beat = self.parent_roll._snap(self._x_to_beat(x))
+                hi = pat.length if pat else beat
+                pts[self._drag_idx][0] = max(0.0, min(hi, beat))
+                pts[self._drag_idx][1] = self._y_to_value(y)
+                self.update()
+        else:
+            old = self._hover_idx
+            self._hover_idx = self._find_handle(x, y, pts)
+            if old != self._hover_idx:
+                self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_idx is not None:
+            pts = self._lane_points()
+            if pts:
+                pts.sort(key=lambda p: p[0])
+            self._drag_idx = None
+            self._commit()
+
+    def _commit(self):
+        # Drop an emptied lane rather than persisting an empty dict, then notify
+        # once (snapshot for undo + engine schedule rebuild via the P3 wire).
+        pat = self.parent_roll._get_edit_pattern()
+        if pat:
+            lane = pat.expression.get(self._lane_name())
+            if lane is not None and not lane.get('points'):
+                pat.expression.pop(self._lane_name(), None)
+        self.parent_roll.state.notify('expression_edit')
+        self.update()
+
+    # -- paint -----------------------------------------------------------
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w = self.width()
+        painter.fillRect(self.rect(), QColor('#12121f'))
+        for frac, col in ((1.0, '#2a2a4a'), (0.5, '#20203a'), (0.0, '#2a2a4a')):
+            y = self._value_to_y(frac)
+            painter.setPen(QPen(QColor(col), 0.5))
+            painter.drawLine(0, y, w, y)
+
+        pat = self.parent_roll._get_edit_pattern()
+        if not pat:
+            return
+        length = pat.length or 1.0
+        variation = self.parent_roll._is_variation_mode()
+        lane = pat.expression.get(self._lane_name())
+        pts = (lane or {}).get('points') or []
+
+        def draw_curve(points, color, width, handles):
+            if points:
+                cps = sorted([(float(p[0]), float(p[1]), 'linear') for p in points],
+                             key=lambda t: t[0])
+                steps = max(32, int(length * 16))
+                prev = None
+                painter.setPen(QPen(QColor(color), width))
+                for i in range(steps + 1):
+                    t = i / steps * length
+                    v = interpolate_curve(cps, t, length, 0.0)
+                    xx, yy = self._beat_to_x(t), self._value_to_y(v)
+                    if prev is not None:
+                        painter.drawLine(prev[0], prev[1], xx, yy)
+                    prev = (xx, yy)
+            if handles:
+                # Iterate the live list order so indices match drag/hover state.
+                for idx, p in enumerate(points):
+                    px, py = self._beat_to_x(p[0]), self._value_to_y(p[1])
+                    if self._drag_idx == idx:
+                        c, s = QColor('#fee440'), 6
+                    elif self._hover_idx == idx:
+                        c, s = QColor('#6ab6ff'), 5
+                    else:
+                        c, s = QColor(color), 4
+                    painter.setPen(QPen(QColor('#000'), 1))
+                    painter.setBrush(c)
+                    painter.drawEllipse(px - s, py - s, s * 2, s * 2)
+
+        painter.setFont(QFont('Segoe UI', 7))
+        if variation:
+            draw_curve(pts, '#6a6a8a', 1, handles=False)
+            painter.setPen(QColor('#6a6a8a'))
+            painter.drawText(6, 13, f'{self._lane_name()} (parent — edit on base pattern)')
+        else:
+            draw_curve(pts, '#00f5d4', 2, handles=True)
+            painter.setPen(QColor('#55557a'))
+            painter.drawText(6, 13, self._lane_name())
 
 
