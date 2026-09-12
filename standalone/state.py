@@ -248,15 +248,23 @@ class Pattern:
     scale: str = 'major'
     preview_mode: str = 'sine'
     overlay_mode: str = 'playing'  # 'off', 'playing', 'always'
+    # Pattern-internal expression sidecar: named lanes (continuous curves and
+    # discrete event lanes) that drive instrument expression, carried WITH the
+    # pattern so it moves/repeats/varies with it. Optional; empty by default.
+    # See design_docs/expression-sidecar.md. Dormant until the engine reads it.
+    expression: dict = field(default_factory=dict)
 
     def to_dict(self):
-        return {
+        d = {
             'id': self.id, 'name': self.name, 'length': self.length,
             'notes': [n.to_dict() for n in self.notes],
             'color': self.color, 'key': self.key, 'scale': self.scale,
             'previewMode': self.preview_mode,
             'overlayMode': self.overlay_mode,
         }
+        if self.expression:
+            d['expression'] = self.expression
+        return d
 
     def ensure_note_ids(self, id_fn):
         """Assign IDs to any note with note_id == 0."""
@@ -273,6 +281,7 @@ class Pattern:
             key=d.get('key', 'C'), scale=d.get('scale', 'major'),
             preview_mode=d.get('previewMode', 'sine'),
             overlay_mode=d.get('overlayMode', 'playing'),
+            expression=dict(d.get('expression', {})),
         )
 
 
@@ -687,9 +696,13 @@ class Variation:
     deletions: list = field(default_factory=list)       # list[int] — note_ids suppressed
     additions: list = field(default_factory=list)       # list[AddedNote]
     splits: list = field(default_factory=list)          # list[SplitOp]
+    # Per-lane expression diffs vs the parent pattern's expression (transform
+    # diff: gain/offset/shift, or wholesale override). Optional; empty by
+    # default. See design_docs/expression-sidecar.md.
+    expression: dict = field(default_factory=dict)
 
     def to_dict(self):
-        return {
+        d = {
             'id': self.id, 'name': self.name, 'parentId': self.parent_id,
             'color': self.color,
             'modifications': [m.to_dict() for m in self.modifications],
@@ -697,6 +710,9 @@ class Variation:
             'additions': [a.to_dict() for a in self.additions],
             'splits': [s.to_dict() for s in self.splits],
         }
+        if self.expression:
+            d['expression'] = self.expression
+        return d
 
     @staticmethod
     def from_dict(d):
@@ -707,6 +723,7 @@ class Variation:
             deletions=d.get('deletions', []),
             additions=[AddedNote.from_dict(a) for a in d.get('additions', [])],
             splits=[SplitOp.from_dict(s) for s in d.get('splits', [])],
+            expression=dict(d.get('expression', {})),
         )
 
 

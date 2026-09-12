@@ -81,3 +81,34 @@ def test_load_tolerates_missing_expression():
     # After P1, Pattern/Variation should expose an (empty) expression mapping.
     p2 = s2.patterns[0]
     assert getattr(p2, 'expression', {}) == {}
+
+
+def test_expression_roundtrip():
+    """P1: expression lanes on Pattern and per-lane diffs on Variation survive a
+    round-trip; empty expression is omitted from the serialized form."""
+    s, p, v = _rich_state()
+    p.expression = {
+        "expression": {"kind": "curve", "points": [[0.0, 0.0], [2.0, 1.0], [4.0, 0.3]]},
+        "coup": {"kind": "events", "events": [[0.5, 1.0], [1.25, 1.0], [2.0, 1.0]]},
+    }
+    v.expression = {"expression": {"gain": 1.4, "offset": 0.0, "shift": 0.25}}
+    s2 = AppState()
+    s2.load_json(s.to_json())
+    p2 = s2.patterns[0]
+    v2 = s2.variations[0]
+    assert p2.expression["expression"]["points"] == [[0.0, 0.0], [2.0, 1.0], [4.0, 0.3]]
+    assert p2.expression["coup"]["events"] == [[0.5, 1.0], [1.25, 1.0], [2.0, 1.0]]
+    assert v2.expression["expression"]["gain"] == 1.4
+    assert v2.expression["expression"]["shift"] == 0.25
+    # Empty expression must not bloat the serialized form.
+    empty = Pattern(id=1, name="e", length=1.0, notes=[], color="#000")
+    assert 'expression' not in empty.to_dict()
+
+
+def test_expression_load_isolation():
+    """from_dict copies the expression dict (mutation isolation, like tags)."""
+    src = {"expression": {"expression": {"kind": "curve", "points": [[0, 0]]}}}
+    p = Pattern.from_dict({'id': 1, 'name': 'p', 'length': 1.0, 'notes': [],
+                           'color': '#000', **src})
+    p.expression.pop('expression')
+    assert 'expression' in src['expression']  # input dict untouched
