@@ -392,6 +392,33 @@ class PianoRoll(QFrame):
         self.expr_offset_sb = _mk_xf('+', -1.0, 1.0, 0.05, 2)
         self.expr_shift_sb = _mk_xf('shift', -16.0, 16.0, 0.25, 2)
 
+        # Per-variation velocity scalar ("repeat it louder/softer" while keeping
+        # the pattern's internal dynamics). Shown whenever a variation is open —
+        # it applies to the whole variation, independent of the active lane.
+        self._var_vel_widgets = []
+        self.var_vel_lbl = QLabel('Vel')
+        self.var_vel_gain_sb = QDoubleSpinBox()
+        self.var_vel_gain_sb.setDecimals(2)
+        self.var_vel_gain_sb.setRange(0.0, 4.0)
+        self.var_vel_gain_sb.setSingleStep(0.05)
+        self.var_vel_gain_sb.setValue(1.0)
+        self.var_vel_gain_sb.setPrefix('×')
+        self.var_vel_gain_sb.setMaximumWidth(66)
+        self.var_vel_gain_sb.valueChanged.connect(lambda v: self._on_var_vel_change())
+        self.var_vel_off_sb = QDoubleSpinBox()
+        self.var_vel_off_sb.setDecimals(0)
+        self.var_vel_off_sb.setRange(-127.0, 127.0)
+        self.var_vel_off_sb.setSingleStep(5.0)
+        self.var_vel_off_sb.setPrefix('+')
+        self.var_vel_off_sb.setMaximumWidth(66)
+        self.var_vel_off_sb.valueChanged.connect(lambda v: self._on_var_vel_change())
+        for w in (self.var_vel_lbl, self.var_vel_gain_sb, self.var_vel_off_sb):
+            w.setVisible(False)
+            w.setToolTip('Variation velocity: × scales the dynamic contrast, '
+                         '+ lifts uniformly (preserves note-to-note differences)')
+            hdr_layout.addWidget(w)
+            self._var_vel_widgets.append(w)
+
         # MIDI record button
         self.rec_btn = QPushButton('Rec')
         self.rec_btn.setCheckable(True)
@@ -646,11 +673,32 @@ class PianoRoll(QFrame):
         if hasattr(self, 'expr_widget'):
             self.expr_widget.update()
 
+    def _load_var_vel(self):
+        var = self._active_variation()
+        g = float(getattr(var, 'vel_gain', 1.0)) if var else 1.0
+        o = float(getattr(var, 'vel_offset', 0.0)) if var else 0.0
+        for sb, v in ((self.var_vel_gain_sb, g), (self.var_vel_off_sb, o)):
+            sb.blockSignals(True)
+            sb.setValue(v)
+            sb.blockSignals(False)
+
+    def _on_var_vel_change(self):
+        """Spinbox edit → write the variation's velocity scalar (louder/softer,
+        preserving internal dynamics).  Applied at resolve; base pattern intact."""
+        var = self._active_variation()
+        if not var:
+            return
+        var.vel_gain = self.var_vel_gain_sb.value()
+        var.vel_offset = self.var_vel_off_sb.value()
+        self.state.notify('note_edit')  # note-affecting → rebuild + undo snapshot
+        self.refresh()
+
     def _sync_expr_controls(self):
         """Show/populate the right expression toolbar controls for the current
         lane + mode: min/max on a base Tier-2 lane, gain/offset/shift when a
-        variation is open.  Called on lane change AND on refresh (entering
-        variation mode doesn't re-fire the lane dropdown)."""
+        variation is open, plus the per-variation velocity scalar.  Called on
+        lane change AND on refresh (entering variation mode doesn't re-fire the
+        lane dropdown)."""
         if not hasattr(self, 'expr_min_sb'):
             return
         variation = self._is_variation_mode()
@@ -662,11 +710,15 @@ class PianoRoll(QFrame):
             self._active_expr_range = (0.0, 1.0)
         if show_xform:
             self._load_expr_transform()
+        if variation:
+            self._load_var_vel()
         for w in (self.expr_min_lbl, self.expr_min_sb,
                   self.expr_max_lbl, self.expr_max_sb):
             w.setVisible(ranged)
         for w in self._expr_xform_widgets:
             w.setVisible(show_xform)
+        for w in self._var_vel_widgets:
+            w.setVisible(variation)
 
     def _set_tool(self, tool):
         self.state.tool = tool

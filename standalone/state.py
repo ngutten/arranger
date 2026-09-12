@@ -700,6 +700,11 @@ class Variation:
     # diff: gain/offset/shift, or wholesale override). Optional; empty by
     # default. See design_docs/expression-sidecar.md.
     expression: dict = field(default_factory=dict)
+    # Velocity scalar for the whole variation — a "louder / softer" diff that
+    # preserves the base pattern's internal dynamics (applied at resolve time):
+    # v' = clamp(round(v*vel_gain + vel_offset), 1, 127). Identity = 1.0 / 0.
+    vel_gain: float = 1.0
+    vel_offset: float = 0.0
 
     def to_dict(self):
         d = {
@@ -712,6 +717,10 @@ class Variation:
         }
         if self.expression:
             d['expression'] = self.expression
+        if self.vel_gain != 1.0:
+            d['velGain'] = self.vel_gain
+        if self.vel_offset != 0.0:
+            d['velOffset'] = self.vel_offset
         return d
 
     @staticmethod
@@ -724,6 +733,8 @@ class Variation:
             additions=[AddedNote.from_dict(a) for a in d.get('additions', [])],
             splits=[SplitOp.from_dict(s) for s in d.get('splits', [])],
             expression=dict(d.get('expression', {})),
+            vel_gain=float(d.get('velGain', 1.0)),
+            vel_offset=float(d.get('velOffset', 0.0)),
         )
 
 

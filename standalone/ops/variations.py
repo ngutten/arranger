@@ -113,6 +113,17 @@ def resolve_variation(state, variation_id) -> list:
 
         result.append(note)
 
+    # Per-variation velocity scalar — a "louder / softer" diff that preserves
+    # the base pattern's internal dynamics (unlike a select-all overwrite).
+    # Applied after deltas/additions: v' = clamp(round(v*gain + offset), 1, 127).
+    # gain scales the dynamic contrast (ratios); offset lifts uniformly
+    # (absolute differences).  Identity (1.0 / 0) is a no-op.
+    vg = float(getattr(var, 'vel_gain', 1.0))
+    vo = float(getattr(var, 'vel_offset', 0.0))
+    if vg != 1.0 or vo != 0.0:
+        for n in result:
+            n.velocity = max(1, min(127, int(round(n.velocity * vg + vo))))
+
     # Sort by start time for consistency
     result.sort(key=lambda n: (n.start, n.pitch))
     return result

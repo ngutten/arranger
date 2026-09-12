@@ -802,3 +802,56 @@ class TestSplitAddedNote:
         assert variation_split_added_note(s, var, added.note_id, 0.0) is None
         assert variation_split_added_note(s, var, added.note_id, 1.0) is None
         assert len(var.additions) == 1
+
+
+class TestVariationVelocityScalar:
+    """Per-variation velocity scalar: a 'louder/softer' diff that preserves the
+    base pattern's internal dynamics (applied at resolve time)."""
+
+    def test_identity_is_noop(self, var_state):
+        var = create_variation(var_state, var_state.patterns[0].id)
+        notes = resolve_variation(var_state, var.id)
+        vels = sorted(n.velocity for n in notes)
+        assert vels == [80, 90, 100]  # unchanged
+
+    def test_gain_scales_and_preserves_ratios(self, var_state):
+        var = create_variation(var_state, var_state.patterns[0].id)
+        var.vel_gain = 1.2  # 100->120, 80->96, 90->108
+        notes = {n.pitch: n.velocity for n in resolve_variation(var_state, var.id)}
+        assert notes[60] == 120 and notes[64] == 96 and notes[67] == 108
+        # differences preserved (not flattened)
+        assert notes[60] != notes[64] != notes[67]
+
+    def test_offset_lifts_uniformly_preserving_differences(self, var_state):
+        var = create_variation(var_state, var_state.patterns[0].id)
+        var.vel_offset = 15  # 100->115, 80->95, 90->105
+        notes = {n.pitch: n.velocity for n in resolve_variation(var_state, var.id)}
+        assert notes[60] == 115 and notes[64] == 95 and notes[67] == 105
+        # absolute differences unchanged
+        assert notes[60] - notes[64] == 100 - 80
+
+    def test_clamps_to_1_127(self, var_state):
+        var = create_variation(var_state, var_state.patterns[0].id)
+        var.vel_gain = 2.0  # 100->200, 80->160, 90->180 all clamp to 127
+        vels = [n.velocity for n in resolve_variation(var_state, var.id)]
+        assert all(v == 127 for v in vels)
+        var.vel_gain = 1.0
+        var.vel_offset = -200  # all clamp to 1
+        vels = [n.velocity for n in resolve_variation(var_state, var.id)]
+        assert all(v == 1 for v in vels)
+
+    def test_base_pattern_untouched(self, var_state):
+        var = create_variation(var_state, var_state.patterns[0].id)
+        var.vel_gain, var.vel_offset = 1.3, 10
+        resolve_variation(var_state, var.id)
+        assert [n.velocity for n in var_state.patterns[0].notes] == [100, 80, 90]
+
+    def test_roundtrips_through_serialization(self, var_state):
+        var = create_variation(var_state, var_state.patterns[0].id)
+        var.vel_gain, var.vel_offset = 1.25, -8.0
+        restored = Variation.from_dict(var.to_dict())
+        assert restored.vel_gain == pytest.approx(1.25)
+        assert restored.vel_offset == pytest.approx(-8.0)
+        # identity omitted from the dict
+        assert 'velGain' not in create_variation(
+            var_state, var_state.patterns[0].id).to_dict()

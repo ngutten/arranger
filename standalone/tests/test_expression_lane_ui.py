@@ -306,6 +306,27 @@ def test_variation_identity_transform_is_dropped(qapp):
     assert 'expression' not in var.expression  # clean inherit again
 
 
+def test_variation_velocity_scalar_ui(qapp):
+    pr, s, pat, var = _make_variation_roll()
+    # velocity scalar spinboxes are shown in variation mode (any lane)
+    assert pr.var_vel_gain_sb.isVisibleTo(pr)
+    assert pr.var_vel_off_sb.isVisibleTo(pr)
+    assert pr.var_vel_gain_sb.value() == pytest.approx(1.0)
+    fired = []
+    s.on_change(lambda src: fired.append(src))
+    pr.var_vel_gain_sb.setValue(1.2)
+    pr.var_vel_off_sb.setValue(10.0)
+    assert var.vel_gain == pytest.approx(1.2)
+    assert var.vel_offset == pytest.approx(10.0)
+    assert 'note_edit' in fired
+
+
+def test_variation_velocity_hidden_on_base_pattern(qapp):
+    pr, s, pat = _make_roll([[0.0, 0.5]], lane_data='expr:curve:expression')
+    assert not pr._is_variation_mode()
+    assert not pr.var_vel_gain_sb.isVisibleTo(pr)
+
+
 if __name__ == "__main__":
     app = QApplication.instance() or QApplication([])
     test_dropdown_offers_expression_lane(app)
