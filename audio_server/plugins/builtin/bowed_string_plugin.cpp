@@ -315,12 +315,17 @@ public:
                               {"bow_position",0.12f},{"brightness",0.60f},
                               {"friction_noise",0.25f},{"vibrato_depth",0.02f}} },
             // Hurdy-Gurdy: tuned by ear against real recordings (ngutten, 2026-09).
+            // chien is a LOW sustained-buzz bed now that coups are placed
+            // explicitly (pattern coup lane -> coup_trigger).  The old 0.45 bed
+            // read as constant popping; ~0.065 is a natural rasp floor.
+            // bow_position 0.145 sits the formant hump for a reedy low drone
+            // (pitch-dependent — the hump tracks harmonic number, not Hz).
             { "Hurdy-Gurdy", {{"gain",0.6f},{"bow_speed",0.051f},{"bow_force",0.88f},
-                              {"bow_position",0.164f},{"bow_attack",0.04f},
+                              {"bow_position",0.145f},{"bow_attack",0.04f},
                               {"bow_release",0.144f},{"brightness",0.608f},
                               {"noise",0.0045f},{"friction_noise",0.096f},
                               {"vibrato_depth",0.06f},{"body",0.312f},{"glide",0.088f},
-                              {"chien",0.45f}} },
+                              {"chien",0.065f}} },
         };
 
         d.note_attrs = {
