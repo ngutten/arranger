@@ -118,6 +118,12 @@ struct BowExt {
     // Per-note multiplier on the bow-attack time (from the "attack" attr).
     float attack_mul = 1.0f;
 
+    // Smoothed wheel (|expression|) for the DRIVE and loudness — a ~60 ms
+    // low-pass so fast crank wiggles don't tremolo the drone (real drones hold
+    // steady loudness); slow expression drifts still pass. The coup reads the
+    // RAW expression derivative separately, so buzz accents stay sharp.
+    float wheel_smooth = 1.0f;
+
     // Velocity-derived output gain.  A bowed string self-normalizes (the
     // Helmholtz limit-cycle amplitude is set by bow force/speed + the loop, not
     // by strike energy), so note velocity barely moves the steady level on its
@@ -201,10 +207,17 @@ public:
             { "audio_out", "Audio Out", "Stereo audio output.",
               PluginPortType::AudioStereo, PortRole::Output },
 
-            // Tier-1 universal expression -> the WHEEL: drives bow velocity and
-            // dynamics continuously. Neutral 1.0 unconnected (note-driven play
-            // unchanged); connect a control source / pattern lane to crank it.
-            standard_expression_input(),
+            // Tier-1 universal expression -> the WHEEL: 0 = stopped, 1 = full
+            // speed; drives bow velocity and dynamics. A brief ACCELERATION (an
+            // upward bump) fires the chien buzz — that's how players "coup"
+            // (a wheel-speed-up, not a reversal). Neutral 1.0 unconnected
+            // (note-driven playback unchanged); connect a control source / pattern
+            // lane to crank it.
+            { "expression", "Expression (Wheel)",
+              "The wheel: 0=stopped .. 1=full speed (drives dynamics). A brief "
+              "upward acceleration fires the chien buzz. 1.0 when unconnected.",
+              PluginPortType::Control, PortRole::Input,
+              ControlHint::Continuous, 1.0f, 0.0f, 1.0f },
 
             // --- Primary controls (visible on canvas) ---
             { "gain", "Gain", "Output level.",
@@ -251,6 +264,12 @@ public:
               PluginPortType::Control, PortRole::Input,
               ControlHint::Continuous, 0.12f, 0.0f, 1.0f },
 
+            { "chien", "Chien (Buzz)", "Buzzing-bridge amount. A sharp rise in "
+              "Expression (a wheel-speed 'coup') fires a percussive buzz — the "
+              "hurdy-gurdy rhythm. 0 = off; needs Expression driven to sound.",
+              PluginPortType::Control, PortRole::Input,
+              ControlHint::Continuous, 0.0f, 0.0f, 1.0f },
+
             { "vibrato_rate", "Vibrato Rate", "Bow-speed vibrato frequency (Hz).",
               PluginPortType::Control, PortRole::Input,
               ControlHint::Continuous, 5.5f, 0.1f, 12.0f },
@@ -289,7 +308,8 @@ public:
                               {"bow_position",0.164f},{"bow_attack",0.04f},
                               {"bow_release",0.144f},{"brightness",0.608f},
                               {"noise",0.0045f},{"friction_noise",0.096f},
-                              {"vibrato_depth",0.06f},{"body",0.312f},{"glide",0.088f}} },
+                              {"vibrato_depth",0.06f},{"body",0.312f},{"glide",0.088f},
+                              {"chien",0.45f}} },
         };
 
         d.note_attrs = {
@@ -349,6 +369,7 @@ public:
 
         // Velocity -> output dynamics (self-normalizing string needs this).
         e.vel_gain = 0.22f + 0.78f * v->velocity;
+        e.wheel_smooth = 1.0f;   // start at full (neutral) wheel
 
         e.rng = 13337u ^ (static_cast<uint32_t>(pitch) * 2654435761u)
                        ^ (static_cast<uint32_t>(velocity) * 40503u);
@@ -411,6 +432,7 @@ public:
         const float brightness = std::clamp(ctrl("brightness", 0.5f), 0.0f, 1.0f);
         const float noise_amt  = ctrl("noise", 0.02f);
         const float fric_noise = std::clamp(ctrl("friction_noise", 0.25f), 0.0f, 1.0f);
+        const float chien      = std::clamp(ctrl("chien", 0.0f), 0.0f, 1.0f);
         const float vib_rate   = ctrl("vibrato_rate", 5.5f);
         const float vib_depth  = ctrl("vibrato_depth", 0.03f);
         const float body_amt   = std::clamp(ctrl("body", 0.35f), 0.0f, 1.0f);
@@ -446,6 +468,9 @@ public:
 
         // Onset-click decay (~6 ms): a short broadband burst per note-on.
         const float click_decay = std::exp(-1.0f / (0.006f * sr));
+
+        // Wheel smoothing (~60 ms) for drive/loudness — de-tremolos fast cranks.
+        const float wheel_slew = 1.0f - std::exp(-1.0f / (0.06f * sr));
 
         // Body resonance biquad (fixed ~500 Hz, moderate Q) — a light nod to
         // the instrument body; mixed in by `body_amt`.
@@ -487,15 +512,19 @@ public:
                 float vib   = vib_depth * std::sin(e.vib_phase);
                 float scr   = noise_amt * xorshift_float(e.rng);
 
-                // Wheel throttle: expression drives bow velocity (and dynamics
-                // below). Per-sample when connected, else the neutral 1.0.
+                // Wheel: expression (0..1) drives bow velocity and dynamics.
+                // Per-sample when connected, else the neutral 1.0. Smoothed so
+                // fast cranks don't tremolo the drone; the coup reads the raw
+                // derivative separately for sharp accents.
                 float expr = expr_buf
                     ? ((expr_buf->samples && expr_buf->samples_written)
                         ? expr_buf->samples[i] : expr_buf->value)
                     : 1.0f;
                 expr = std::clamp(expr, 0.0f, 1.0f);
+                e.wheel_smooth += wheel_slew * (expr - e.wheel_smooth);
+                float wheel = e.wheel_smooth;   // smoothed: drive/loudness don't tremolo
 
-                float bowv  = (e.bow * bow_speed * (1.0f + vib) + scr * e.bow) * expr;
+                float bowv  = (e.bow * bow_speed * (1.0f + vib) + scr * e.bow) * wheel;
 
                 // --- String tuning: split the period at the bow point ---
                 float p  = VoiceManager<BowExt>::interpolated_pitch(v, i, N);
@@ -607,9 +636,68 @@ public:
 
                 float sig  = tone + bed;
 
-                float sample = sig * amp * gain * e.vel_gain * (0.2f + 0.8f * expr);
+                float sample = sig * amp * gain * e.vel_gain * (0.2f + 0.8f * wheel);
                 L[i] += sample * gl;
                 if (out->right) R[i] += sample * gr;
+            }
+        }
+
+        // --- Coup / chien: the buzzing bridge, keyed to fast rises in the
+        // expression (wheel) signal. A sharp wheel acceleration ("coup") fires a
+        // short percussive buzz burst — the hurdy-gurdy's rhythmic signature. ---
+        if (chien > 0.0f) {
+            bool any_active = false;
+            for (int vi = 0; vi < SYNTH_MAX_VOICES; ++vi)
+                if (vm_.voices[vi].active) { any_active = true; break; }
+
+            // Accent triggers on a POSITIVE wheel acceleration (a "coup" is a
+            // brief speed-up, not a reversal). Lower threshold when chien higher.
+            const float accel_thresh = 6.0f * (1.0f - 0.6f * chien);   // d(expr)/dt
+            const float atk = 1.0f - std::exp(-1.0f / (0.004f * sr));  // ~4 ms
+            const float rel = 1.0f - std::exp(-1.0f / (0.15f * sr));   // ~150 ms
+            const float flut_inc = 2.0f * static_cast<float>(M_PI) * 140.0f / sr;
+
+            for (int i = 0; i < N; ++i) {
+                float expr = expr_buf
+                    ? ((expr_buf->samples && expr_buf->samples_written)
+                        ? expr_buf->samples[i] : expr_buf->value)
+                    : 1.0f;
+                expr = std::clamp(expr, 0.0f, 1.0f);
+                float wheel = expr;
+                float d = (expr - coup_prev_expr_) * sr;   // wheel acceleration
+                coup_prev_expr_ = expr;
+
+                // A real chien buzzes CONTINUOUSLY while the wheel turns fast,
+                // with the coups (brief POSITIVE accelerations) as accents on top
+                // — so it isn't silent between cranks.
+                float sustained = 0.4f * std::clamp((wheel - 0.3f) / 0.7f, 0.0f, 1.0f);
+                float accent = d > accel_thresh
+                    ? std::min(1.2f, (d - accel_thresh) * 0.08f) : 0.0f;
+                float target = (sustained + accent) * chien;
+
+                coup_env_ += (target - coup_env_) * (target > coup_env_ ? atk : rel);
+                if (!any_active || coup_env_ < 1e-4f) continue;
+
+                // The buzz is the string's TONE getting brightened/distorted by
+                // the rattling bridge (matches hg3: a bright rasp that adds
+                // broadband HF to the existing tone), gated by a fast flutter for
+                // the rattle rhythm — organic and pitched, not a chiptune square
+                // or white static.
+                coup_flutter_ += flut_inc;
+                if (coup_flutter_ > 2.0f * static_cast<float>(M_PI))
+                    coup_flutter_ -= 2.0f * static_cast<float>(M_PI);
+                float fl   = std::sin(coup_flutter_) > 0.0f ? 1.0f : 0.25f; // rattle gate
+                float t    = 0.5f * (L[i] + (out->right ? R[i] : L[i]));    // tone
+                // Brighten: strong saturation adds high harmonics; a 1-pole
+                // high-pass on it tilts the rasp brighter (real chien sparkles up
+                // top). coup_hp_ is the low-passed part we subtract out.
+                float bright = std::tanh(6.0f * t) - 0.85f * t;
+                coup_hp_ += 0.25f * (bright - coup_hp_);
+                float bright_hf = bright + 1.3f * (bright - coup_hp_);  // HF-tilted
+                float grit = 0.75f + 0.25f * xorshift_float(coup_rng_);
+                float buzz = fl * grit * bright_hf * coup_env_ * 1.6f;
+                L[i] += buzz;
+                if (out->right) R[i] += buzz;
             }
         }
 
@@ -622,6 +710,17 @@ public:
 
 private:
     VoiceManager<BowExt> vm_;
+
+    // --- Coup / chien (the buzzing bridge) state, instrument-level ---
+    // The trompette's loose bridge ("the dog") buzzes when the wheel is
+    // accelerated sharply (the coup de poignet). We key it off the DERIVATIVE
+    // of the expression (wheel) signal: a fast rise fires a short buzz burst.
+    // One bridge → one buzz mixed into the output (not per-voice).
+    float    coup_prev_expr_ = 1.0f;
+    float    coup_env_       = 0.0f;   // buzz energy, decays after each coup
+    float    coup_flutter_   = 0.0f;   // rattle oscillator phase
+    float    coup_hp_        = 0.0f;   // 1-pole state for the buzz HF tilt
+    uint32_t coup_rng_       = 0x9E3779B9u;
 };
 
 REGISTER_PLUGIN(BowedStringPlugin);
