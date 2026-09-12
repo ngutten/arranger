@@ -166,6 +166,49 @@ def _build_graph(state, sf2_path: Optional[str]) -> dict:
 # as the note.  The FluidSynth plugin applies them per-note via
 # fluid_synth_tune_notes, so no channel pool is needed.
 
+def _instrument_nodes_for_track(state, track_id):
+    """Node id(s) that a track's expression/coup CONTROL events must target.
+
+    Notes reach the synth by MIDI fan-out through the track_source (the node
+    ``track_<id>``), but set_param does NOT ride event connections — so control
+    (the wheel / coup_trigger) has to target the instrument node itself.  Walk
+    the signal graph from ``track_<id>`` along MIDI/event connections and return
+    the reachable downstream nodes (synths and any event processors in between;
+    the track_source itself excluded).  set_param on a node lacking the port is
+    a silent no-op, so over-targeting is harmless.
+
+    Falls back to ``["track_<id>"]`` when there is no signal graph (the default
+    graph routes to a shared non-expressive synth anyway).
+
+    NOTE: control is per-NODE, not per-channel.  If several expression-driven
+    tracks fan into ONE shared synth node they will fight over its controls;
+    an expressive part wants its own instrument node (the 1-track-1-synth case,
+    e.g. a hurdy-gurdy, is the norm and works cleanly).
+    """
+    src = f"track_{track_id}"
+    sg = getattr(state, 'signal_graph', None)
+    if sg is None:
+        return [src]
+    try:
+        from ..graph_editor.graph_model import PortType
+    except Exception:
+        return [src]
+    reachable, seen, frontier = [], {src}, [src]
+    while frontier:
+        nid = frontier.pop()
+        for c in sg.connections:
+            if c.from_node != nid:
+                continue
+            if sg._port_type_for(c.from_node, c.from_port) != PortType.MIDI:
+                continue  # follow only event connections, not audio
+            if c.to_node in seen:
+                continue
+            seen.add(c.to_node)
+            reachable.append(c.to_node)
+            frontier.append(c.to_node)
+    return reachable or [src]
+
+
 def _build_server_schedule(state) -> list[dict]:
     """Convert AppState to a flat list of server event dicts."""
     events = []
@@ -232,10 +275,13 @@ def _build_server_schedule(state) -> list[dict]:
             continue
 
         transpose = state.compute_transpose(pl)
-        # Pattern expression sidecar: continuous lanes carried on the pattern,
-        # resolved here so they repeat/vary WITH the placement.  Discrete/event
-        # lanes are a later phase (P3.5).  See design_docs/expression-sidecar.md.
+        # Pattern expression sidecar: lanes carried on the pattern, resolved
+        # here so they repeat/vary WITH the placement.  Control targets the
+        # INSTRUMENT node(s) downstream of the track_source (set_param doesn't
+        # ride event connections).  See design_docs/expression-sidecar.md.
         expr_lanes = resolve_placement_expression(state, pl)
+        expr_target_nodes = (_instrument_nodes_for_track(state, t.id)
+                             if expr_lanes else [])
         reps = pl.repeats or 1
         for rep in range(reps):
             offset = pl.time + rep * pat_length
@@ -282,66 +328,68 @@ def _build_server_schedule(state) -> list[dict]:
                             "pitch": p, "velocity": 0, "value": te.value,
                         })
 
-            # --- Pattern expression lanes (continuous) ---
-            # Sampled densely over this repetition's span and delivered as
-            # set_param control events on the track node (port_id = lane name).
-            # The synth reads the matching control input block-rate (e.g.
-            # bowed_string "expression" = wheel speed); a lane the synth doesn't
-            # declare is a silent set_param no-op, so patterns stay portable.
-            # No graph edge is needed: set_param on a disconnected control port
-            # is read directly (plugin_adapter.cpp).  16 samples/beat mirrors the
-            # automation-curve sampler below; the synth's own slew smooths it.
-            for lane_name, lane in expr_lanes.items():
-                if not isinstance(lane, dict):
-                    continue
-                kind = lane.get('kind', 'curve')
-                if kind == 'curve':
-                    pts = lane.get('points') or []
-                    if not pts:
+            # --- Pattern expression lanes ---
+            # Delivered as set_param control events on the INSTRUMENT node(s)
+            # downstream of the track_source (port_id = lane name).  The synth
+            # reads the matching control input block-rate (e.g. bowed_string
+            # "expression" = wheel speed, "coup_trigger" = a coup); a lane a
+            # synth doesn't declare is a silent set_param no-op, so patterns stay
+            # portable.  No graph edge is needed: set_param on a disconnected
+            # control port is read directly (plugin_adapter.cpp).  Curve lanes:
+            # 16 samples/beat, smoothed by the synth's own slew.  Event lanes:
+            # a brief trigger pulse per marker.
+            for tgt_node in expr_target_nodes:
+                for lane_name, lane in expr_lanes.items():
+                    if not isinstance(lane, dict):
                         continue
-                    curve_points = [
-                        (float(pt[0]), float(pt[1]),
-                         pt[2] if len(pt) > 2 else 'linear')
-                        for pt in pts
-                    ]
-                    num_samples = max(16, int(pat_length * 16))
-                    for i in range(num_samples + 1):
-                        lt = (i / num_samples) * pat_length if num_samples > 0 else 0.0
-                        val = _interp_expr(curve_points, lt, pat_length, 0.0)
-                        events.append({
-                            "beat": offset + lt, "type": "control",
-                            "node_id": node_id, "port_id": lane_name,
-                            "channel": 0, "pitch": 0, "velocity": 0,
-                            "value": float(val),
-                        })
-                elif kind == 'events':
-                    # Discrete markers (e.g. coups): each fires the synth's
-                    # trigger input (port_id = lane name, e.g. 'coup_trigger')
-                    # as a brief rising-then-falling pulse.  The pulse is held
-                    # for ~30 ms of real time (>= one control block) so the
-                    # block-rate read sees the rising edge and then the return
-                    # to zero — one marker = one trigger.
-                    evs = lane.get('events') or []
-                    if not evs:
-                        continue
-                    bpm = getattr(state, 'bpm', 120.0) or 120.0
-                    pulse_beats = max(1e-3, 0.030 * bpm / 60.0)  # ~30 ms in beats
-                    for ev in evs:
-                        ebeat = float(ev[0])
-                        strength = float(ev[1]) if len(ev) > 1 else 1.0
-                        t0 = offset + ebeat
-                        events.append({
-                            "beat": t0, "type": "control",
-                            "node_id": node_id, "port_id": lane_name,
-                            "channel": 0, "pitch": 0, "velocity": 0,
-                            "value": max(0.0, min(1.0, strength)),
-                        })
-                        events.append({
-                            "beat": t0 + pulse_beats, "type": "control",
-                            "node_id": node_id, "port_id": lane_name,
-                            "channel": 0, "pitch": 0, "velocity": 0,
-                            "value": 0.0,
-                        })
+                    kind = lane.get('kind', 'curve')
+                    if kind == 'curve':
+                        pts = lane.get('points') or []
+                        if not pts:
+                            continue
+                        curve_points = [
+                            (float(pt[0]), float(pt[1]),
+                             pt[2] if len(pt) > 2 else 'linear')
+                            for pt in pts
+                        ]
+                        num_samples = max(16, int(pat_length * 16))
+                        for i in range(num_samples + 1):
+                            lt = (i / num_samples) * pat_length if num_samples > 0 else 0.0
+                            val = _interp_expr(curve_points, lt, pat_length, 0.0)
+                            events.append({
+                                "beat": offset + lt, "type": "control",
+                                "node_id": tgt_node, "port_id": lane_name,
+                                "channel": 0, "pitch": 0, "velocity": 0,
+                                "value": float(val),
+                            })
+                    elif kind == 'events':
+                        # Discrete markers (e.g. coups): each fires the synth's
+                        # trigger input (port_id = lane name, e.g. 'coup_trigger')
+                        # as a brief rising-then-falling pulse held for ~30 ms of
+                        # real time (>= one control block) so the block-rate read
+                        # sees the rising edge then the return to zero — one
+                        # marker = one trigger.
+                        evs = lane.get('events') or []
+                        if not evs:
+                            continue
+                        bpm = getattr(state, 'bpm', 120.0) or 120.0
+                        pulse_beats = max(1e-3, 0.030 * bpm / 60.0)  # ~30 ms
+                        for ev in evs:
+                            ebeat = float(ev[0])
+                            strength = float(ev[1]) if len(ev) > 1 else 1.0
+                            t0 = offset + ebeat
+                            events.append({
+                                "beat": t0, "type": "control",
+                                "node_id": tgt_node, "port_id": lane_name,
+                                "channel": 0, "pitch": 0, "velocity": 0,
+                                "value": max(0.0, min(1.0, strength)),
+                            })
+                            events.append({
+                                "beat": t0 + pulse_beats, "type": "control",
+                                "node_id": tgt_node, "port_id": lane_name,
+                                "channel": 0, "pitch": 0, "velocity": 0,
+                                "value": 0.0,
+                            })
 
     # --- Beat tracks ---
     for bp in state.beat_placements:

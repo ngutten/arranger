@@ -205,6 +205,41 @@ def test_arbitrary_lane_name_is_emitted_verbatim():
         assert e['value'] == pytest.approx(0.5, abs=1e-3)
 
 
+def test_control_targets_instrument_node_not_track_source():
+    """Regression: in a real signal graph the track node (track_<id>) is a MIDI
+    track_source; the instrument is a SEPARATE downstream node.  set_param does
+    not ride event connections, so expression/coup control must target the synth
+    node, not the track_source (else nothing reaches the instrument)."""
+    from standalone.graph_editor.graph_model import (
+        GraphModel, GraphNode, GraphConnection)
+    s, t, pat = _ramp_state()
+    # add a coup lane too
+    pat.expression['coup_trigger'] = {'kind': 'events', 'events': [[1.0, 0.9]]}
+    sg = GraphModel()
+    sg.add_node(GraphNode(node_type='track_source', node_id=f'track_{t.id}'))
+    sg.add_node(GraphNode(node_type='builtin.bowed_string', node_id='synth-xyz'))
+    sg.add_node(GraphNode(node_type='output', node_id='out-1'))
+    sg.connections.append(GraphConnection(
+        from_node=f'track_{t.id}', from_port='events_out',
+        to_node='synth-xyz', to_port='events_in'))
+    sg.connections.append(GraphConnection(
+        from_node='synth-xyz', from_port='audio_out_L',
+        to_node='out-1', to_port='audio_in_L_0'))
+    s.signal_graph = sg
+
+    events = _build_server_schedule(s)
+    expr = [e for e in events if e.get('port_id') == 'expression']
+    coup = [e for e in events if e.get('port_id') == 'coup_trigger']
+    assert expr and coup
+    assert {e['node_id'] for e in expr} == {'synth-xyz'}, \
+        "expression must target the synth node, not the track_source"
+    assert {e['node_id'] for e in coup} == {'synth-xyz'}, \
+        "coup_trigger must target the synth node, not the track_source"
+    # and NOT the track_source
+    assert not any(e['node_id'] == f'track_{t.id}'
+                   for e in expr + coup)
+
+
 def test_variation_inherits_parent_lanes():
     """A variation placement inherits the parent's lanes (P4 adds transforms)."""
     from standalone.ops.variations import create_variation
