@@ -46,16 +46,17 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-def _make_roll(points):
+def _make_roll(points, lane_data='expr:curve:expression', expression=None):
     host = _StubApp()
     s = host.state
     s.bpm = 120.0
     t = Track(id=s.new_id(), name='HG', channel=0)
     s.tracks.append(t)
+    if expression is None:
+        expression = {'expression': {'kind': 'curve', 'points': points}}
     pat = Pattern(id=s.new_id(), name='Drone', length=4.0,
                   notes=[Note(pitch=55, start=0.0, duration=4.0, velocity=100)],
-                  color='#8a2be2',
-                  expression={'expression': {'kind': 'curve', 'points': points}})
+                  color='#8a2be2', expression=expression)
     s.patterns.append(pat)
     s.sel_pat = pat.id
     s.sel_variation = None
@@ -63,7 +64,7 @@ def _make_roll(points):
     pr = PianoRoll(None, host)
     pr.resize(900, 500)
     pr.expr_widget.resize(820, 50)
-    idx = pr.lane_cb.findData('expr:expression')
+    idx = pr.lane_cb.findData(lane_data)
     pr.lane_cb.setCurrentIndex(idx)
     pr._on_lane_change(idx)
     return pr, s, pat
@@ -85,7 +86,7 @@ def _release(w, x, y, btn=Qt.LeftButton):
 
 def test_dropdown_offers_expression_lane(qapp):
     pr, s, pat = _make_roll([[0.0, 0.2], [4.0, 0.8]])
-    assert pr.lane_cb.findData('expr:expression') >= 0
+    assert pr.lane_cb.findData('expr:curve:expression') >= 0
     assert pr._is_expr_lane()
     # Toggle: expression strip replaces the velocity strip.
     assert pr.expr_widget.isVisibleTo(pr)
@@ -151,6 +152,60 @@ def test_added_value_reflects_click_height(qapp):
     assert added[1] == pytest.approx(0.9, abs=0.05)
 
 
+def _events(pat):
+    return (pat.expression.get('coup_trigger') or {}).get('events') or []
+
+
+def test_coup_lane_offered_and_is_event_kind(qapp):
+    pr, s, pat = _make_roll([], lane_data='expr:events:coup_trigger',
+                            expression={})
+    assert pr.lane_cb.findData('expr:events:coup_trigger') >= 0
+    assert pr._is_expr_lane()
+    assert pr._active_expr_kind == 'events'
+    assert pr._active_expr_lane == 'coup_trigger'
+    assert pr.expr_widget.isVisibleTo(pr)
+
+
+def test_coup_click_adds_event_marker(qapp):
+    pr, s, pat = _make_roll([], lane_data='expr:events:coup_trigger',
+                            expression={})
+    fired = []
+    s.on_change(lambda src: fired.append(src))
+    ew = pr.expr_widget
+    x = int(2.0 * pr.BW)
+    _press(ew, x, 20)
+    _release(ew, x, 20)
+    evs = _events(pat)
+    assert len(evs) == 1
+    assert round(evs[0][0], 3) == 2.0
+    assert evs[0][1] > 0.0                       # a positive strength
+    assert pat.expression['coup_trigger']['kind'] == 'events'
+    assert fired == ['expression_edit']
+
+
+def test_coup_right_click_deletes_marker(qapp):
+    pr, s, pat = _make_roll(
+        [], lane_data='expr:events:coup_trigger',
+        expression={'coup_trigger': {'kind': 'events',
+                                     'events': [[1.0, 0.8], [3.0, 0.6]]}})
+    ew = pr.expr_widget
+    _press(ew, int(1.0 * pr.BW), ew._value_to_y(0.8), Qt.RightButton)
+    beats = [round(e[0], 3) for e in _events(pat)]
+    assert 1.0 not in beats and len(beats) == 1
+
+
+def test_curve_and_coup_lanes_coexist_on_one_pattern(qapp):
+    pr, s, pat = _make_roll(
+        [], lane_data='expr:events:coup_trigger',
+        expression={'expression': {'kind': 'curve', 'points': [[0.0, 0.3], [4.0, 0.9]]}})
+    # Adding a coup must not disturb the existing continuous wheel curve.
+    ew = pr.expr_widget
+    _press(ew, int(2.0 * pr.BW), 20)
+    _release(ew, int(2.0 * pr.BW), 20)
+    assert len(_events(pat)) == 1
+    assert pat.expression['expression']['points'] == [[0.0, 0.3], [4.0, 0.9]]
+
+
 if __name__ == "__main__":
     app = QApplication.instance() or QApplication([])
     test_dropdown_offers_expression_lane(app)
@@ -159,4 +214,8 @@ if __name__ == "__main__":
     test_right_click_deletes_breakpoint(app)
     test_variation_mode_is_read_only(app)
     test_added_value_reflects_click_height(app)
+    test_coup_lane_offered_and_is_event_kind(app)
+    test_coup_click_adds_event_marker(app)
+    test_coup_right_click_deletes_marker(app)
+    test_curve_and_coup_lanes_coexist_on_one_pattern(app)
     print("OK: expression-lane UI behaviour")

@@ -270,6 +270,17 @@ public:
               PluginPortType::Control, PortRole::Input,
               ControlHint::Continuous, 0.0f, 0.0f, 1.0f },
 
+            // Discrete coup trigger: a rising edge fires ONE percussive buzz of
+            // the given strength, directly — no wheel acceleration needed and
+            // independent of the chien amount (so a placed coup always sounds,
+            // even at full wheel speed). Driven by the pattern 'coup' event lane
+            // as a brief pulse per marker. 0 when idle.
+            { "coup_trigger", "Coup Trigger", "Rising edge fires one coup "
+              "(buzz) of this strength, independent of wheel speed. Pulsed by "
+              "the pattern coup lane. 0 when idle.",
+              PluginPortType::Control, PortRole::Input,
+              ControlHint::Continuous, 0.0f, 0.0f, 1.0f },
+
             { "vibrato_rate", "Vibrato Rate", "Bow-speed vibrato frequency (Hz).",
               PluginPortType::Control, PortRole::Input,
               ControlHint::Continuous, 5.5f, 0.1f, 12.0f },
@@ -642,10 +653,24 @@ public:
             }
         }
 
-        // --- Coup / chien: the buzzing bridge, keyed to fast rises in the
-        // expression (wheel) signal. A sharp wheel acceleration ("coup") fires a
-        // short percussive buzz burst — the hurdy-gurdy's rhythmic signature. ---
-        if (chien > 0.0f) {
+        // --- Coup / chien: the buzzing bridge. Two ways to fire it:
+        //  (1) a sharp rise in the wheel signal (a drawn wheel surge), and
+        //  (2) an explicit coup TRIGGER (a placed coup marker) — a rising edge
+        //      on coup_trigger seeds the buzz envelope directly, scaled by its
+        //      strength, independent of wheel speed and of the chien amount.
+        // (2) is the ergonomic path: one marker = one reliable coup at any wheel
+        // level. The buzz character (below) is identical for both. ---
+        {
+            const float coup_trig = ctrl("coup_trigger", 0.0f);
+            if (coup_trig > 0.001f && coup_trigger_prev_ <= 0.001f) {
+                // Rising edge: seed a sharp buzz onset that then decays (rel).
+                coup_env_ = std::max(coup_env_,
+                                     std::clamp(coup_trig, 0.0f, 1.0f) * 1.2f);
+            }
+            coup_trigger_prev_ = coup_trig;
+        }
+
+        if (chien > 0.0f || coup_env_ > 1e-4f) {
             bool any_active = false;
             for (int vi = 0; vi < SYNTH_MAX_VOICES; ++vi)
                 if (vm_.voices[vi].active) { any_active = true; break; }
@@ -716,7 +741,8 @@ private:
     // accelerated sharply (the coup de poignet). We key it off the DERIVATIVE
     // of the expression (wheel) signal: a fast rise fires a short buzz burst.
     // One bridge → one buzz mixed into the output (not per-voice).
-    float    coup_prev_expr_ = 1.0f;
+    float    coup_prev_expr_    = 1.0f;
+    float    coup_trigger_prev_ = 0.0f;  // rising-edge detect for placed coups
     float    coup_env_       = 0.0f;   // buzz energy, decays after each coup
     float    coup_flutter_   = 0.0f;   // rattle oscillator phase
     float    coup_hp_        = 0.0f;   // 1-pole state for the buzz HF tilt

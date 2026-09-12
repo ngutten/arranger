@@ -294,26 +294,54 @@ def _build_server_schedule(state) -> list[dict]:
             for lane_name, lane in expr_lanes.items():
                 if not isinstance(lane, dict):
                     continue
-                if lane.get('kind', 'curve') != 'curve':
-                    continue  # discrete/event lanes: P3.5
-                pts = lane.get('points') or []
-                if not pts:
-                    continue
-                curve_points = [
-                    (float(pt[0]), float(pt[1]),
-                     pt[2] if len(pt) > 2 else 'linear')
-                    for pt in pts
-                ]
-                num_samples = max(16, int(pat_length * 16))
-                for i in range(num_samples + 1):
-                    lt = (i / num_samples) * pat_length if num_samples > 0 else 0.0
-                    val = _interp_expr(curve_points, lt, pat_length, 0.0)
-                    events.append({
-                        "beat": offset + lt, "type": "control",
-                        "node_id": node_id, "port_id": lane_name,
-                        "channel": 0, "pitch": 0, "velocity": 0,
-                        "value": float(val),
-                    })
+                kind = lane.get('kind', 'curve')
+                if kind == 'curve':
+                    pts = lane.get('points') or []
+                    if not pts:
+                        continue
+                    curve_points = [
+                        (float(pt[0]), float(pt[1]),
+                         pt[2] if len(pt) > 2 else 'linear')
+                        for pt in pts
+                    ]
+                    num_samples = max(16, int(pat_length * 16))
+                    for i in range(num_samples + 1):
+                        lt = (i / num_samples) * pat_length if num_samples > 0 else 0.0
+                        val = _interp_expr(curve_points, lt, pat_length, 0.0)
+                        events.append({
+                            "beat": offset + lt, "type": "control",
+                            "node_id": node_id, "port_id": lane_name,
+                            "channel": 0, "pitch": 0, "velocity": 0,
+                            "value": float(val),
+                        })
+                elif kind == 'events':
+                    # Discrete markers (e.g. coups): each fires the synth's
+                    # trigger input (port_id = lane name, e.g. 'coup_trigger')
+                    # as a brief rising-then-falling pulse.  The pulse is held
+                    # for ~30 ms of real time (>= one control block) so the
+                    # block-rate read sees the rising edge and then the return
+                    # to zero — one marker = one trigger.
+                    evs = lane.get('events') or []
+                    if not evs:
+                        continue
+                    bpm = getattr(state, 'bpm', 120.0) or 120.0
+                    pulse_beats = max(1e-3, 0.030 * bpm / 60.0)  # ~30 ms in beats
+                    for ev in evs:
+                        ebeat = float(ev[0])
+                        strength = float(ev[1]) if len(ev) > 1 else 1.0
+                        t0 = offset + ebeat
+                        events.append({
+                            "beat": t0, "type": "control",
+                            "node_id": node_id, "port_id": lane_name,
+                            "channel": 0, "pitch": 0, "velocity": 0,
+                            "value": max(0.0, min(1.0, strength)),
+                        })
+                        events.append({
+                            "beat": t0 + pulse_beats, "type": "control",
+                            "node_id": node_id, "port_id": lane_name,
+                            "channel": 0, "pitch": 0, "velocity": 0,
+                            "value": 0.0,
+                        })
 
     # --- Beat tracks ---
     for bp in state.beat_placements:

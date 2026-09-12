@@ -74,9 +74,12 @@ class PianoRoll(QFrame):
         # the current signal graph (see _refresh_lane_options).
         self._active_lane = 'velocity'
         self._active_attr_decl = None  # decl dict for the active attr lane, if any
-        # Active continuous expression lane when _active_lane is 'expr:<name>'
-        # (the pattern-carried curve editor; see ExpressionLaneWidget).
+        # Active expression lane when _active_lane is 'expr:<kind>:<name>' (the
+        # pattern-carried lane editor; see ExpressionLaneWidget).  kind is
+        # 'curve' (continuous breakpoints) or 'events' (discrete markers, e.g.
+        # coups).
         self._active_expr_lane = 'expression'
+        self._active_expr_kind = 'curve'
 
         # MIDI recording state
         self._rec_midi_in = None       # rtmidi.MidiIn instance while armed/recording
@@ -475,7 +478,11 @@ class PianoRoll(QFrame):
         # Tier-1 universal expression lane — a continuous curve carried on the
         # pattern (Pattern.expression).  Always offered; a synth that doesn't
         # consume 'expression' simply ignores it (the routing is a no-op).
-        cb.addItem('✦ Expression', 'expr:expression')
+        cb.addItem('✦ Expression', 'expr:curve:expression')
+        # Discrete coup lane — one marker fires one hurdy-gurdy coup (buzz) via
+        # the synth's coup_trigger input.  Levels are the wrong tool for an
+        # impulse, so coups get their own event lane.
+        cb.addItem('✦ Coup', 'expr:events:coup_trigger')
         # Restore selection if still present
         want = self._active_lane
         idx = cb.findData(want)
@@ -503,7 +510,10 @@ class PianoRoll(QFrame):
         self._active_lane = self.lane_cb.currentData() or 'velocity'
         self._active_attr_decl = getattr(self, '_lane_attrs', {}).get(self._active_lane)
         if self._is_expr_lane():
-            self._active_expr_lane = self._active_lane.split(':', 1)[1]
+            parts = self._active_lane.split(':', 2)  # ['expr', kind, lane]
+            if len(parts) == 3:
+                self._active_expr_kind = parts[1]
+                self._active_expr_lane = parts[2]
         self._update_lane_widgets()
         if hasattr(self, 'vel_widget'):
             self.vel_widget.update()
@@ -2701,24 +2711,28 @@ class VelocityWidget(QWidget):
 
 
 class ExpressionLaneWidget(QWidget):
-    """Bottom lane (alternative to VelocityWidget): edits a continuous
-    expression curve carried on the pattern itself (Pattern.expression[lane]).
+    """Bottom lane (alternative to VelocityWidget) for the pattern expression
+    sidecar (Pattern.expression[lane]).  Two lane KINDS, chosen by the Lane
+    dropdown:
 
-    Unlike the velocity/attr lane — per-note bars — this is a free breakpoint
-    curve spanning the whole pattern: the continuous sibling of NoteAttr, and
-    the thing the P3 engine wire routes to a synth's 'expression' control (e.g.
-    the hurdy-gurdy wheel).  Shown when an 'expr:<lane>' entry is picked in the
-    Lane dropdown.  Left-drag a handle to move it, left-click empty space to add
-    one, right-click a handle to delete it.  Edits fire state.notify(
-    'expression_edit') so playback rebuilds.  Values are normalised [0,1] and
-    map directly to the control input (no min/max scaling).
+      * 'curve'  — a continuous breakpoint curve (levels): the wheel / dynamics.
+                   Drives a synth's matching continuous control (e.g. the
+                   hurdy-gurdy 'expression' = wheel speed).
+      * 'events' — discrete markers (impulses): e.g. coups.  Each marker is one
+                   event; the engine pulses the synth's trigger input (e.g.
+                   'coup_trigger') so one marker = one coup, at any wheel level.
+                   Levels are the wrong tool for an impulse — hence a separate
+                   kind rather than making you draw a steep bump.
 
-    In variation mode the parent pattern's curve is shown read-only — per-
-    variation expression transforms are a later phase, so only base patterns are
-    editable here.
+    Interaction is the same for both: left-click empty adds an item (grabbed for
+    click-drag), drag moves it (beat + value/strength), right-click deletes it.
+    A gesture persists once via state.notify('expression_edit') — the source the
+    P3 wire and the undo stack key on.  Values are normalised [0,1].  In
+    variation mode the parent's lane is read-only (per-variation transforms are
+    a later phase).
     """
 
-    PAD = 9  # vertical padding so handles at value 0 / 1 aren't clipped
+    PAD = 9  # vertical padding so items at value 0 / 1 aren't clipped
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -2727,17 +2741,23 @@ class ExpressionLaneWidget(QWidget):
         self._drag_idx = None
         self._hover_idx = None
 
-    # -- data / geometry -------------------------------------------------
+    # -- lane identity ---------------------------------------------------
 
     def _lane_name(self):
         return getattr(self.parent_roll, '_active_expr_lane', 'expression')
 
-    def _lane_points(self, create=False):
+    def _kind(self):
+        return getattr(self.parent_roll, '_active_expr_kind', 'curve')
+
+    def _items_key(self):
+        return 'events' if self._kind() == 'events' else 'points'
+
+    def _items(self, create=False):
         """The active lane's [beat, value] list on the edited pattern, or None.
 
-        With create=True, materialises the lane dict so the first click can add
-        a point.  Never creates in variation mode (edits go to base patterns).
-        """
+        A curve point and an event marker are both [beat, value] pairs, so the
+        editing code is shared; only the paint differs.  create=True
+        materialises the lane dict (never in variation mode)."""
         pat = self.parent_roll._get_edit_pattern()
         if not pat:
             return None
@@ -2745,9 +2765,11 @@ class ExpressionLaneWidget(QWidget):
         if lane is None:
             if not create:
                 return None
-            lane = {'kind': 'curve', 'points': []}
+            lane = {'kind': self._kind()}
             pat.expression[self._lane_name()] = lane
-        return lane.setdefault('points', [])
+        return lane.setdefault(self._items_key(), [])
+
+    # -- geometry --------------------------------------------------------
 
     def _usable(self):
         return max(1, self.height() - 2 * self.PAD)
@@ -2771,12 +2793,16 @@ class ExpressionLaneWidget(QWidget):
     def _editable(self):
         return not self.parent_roll._is_variation_mode()
 
-    def _find_handle(self, x, y, pts):
-        thresh, best = 10, None
-        bd = thresh
-        for i, p in enumerate(pts):
-            px, py = self._beat_to_x(p[0]), self._value_to_y(p[1])
-            d = ((x - px) ** 2 + (y - py) ** 2) ** 0.5
+    def _find_handle(self, x, y, items):
+        # Events: match by x mainly (a tall thin tick); curves: match the point.
+        thresh, best, bd = 12, None, 12
+        for i, p in enumerate(items):
+            px = self._beat_to_x(p[0])
+            if self._kind() == 'events':
+                d = abs(x - px)
+            else:
+                py = self._value_to_y(p[1])
+                d = ((x - px) ** 2 + (y - py) ** 2) ** 0.5
             if d <= bd:
                 bd, best = d, i
         return best
@@ -2788,67 +2814,66 @@ class ExpressionLaneWidget(QWidget):
             return
         x, y = event.pos().x(), event.pos().y()
         if event.button() == Qt.RightButton:
-            pts = self._lane_points()
-            if pts:
-                idx = self._find_handle(x, y, pts)
+            items = self._items()
+            if items:
+                idx = self._find_handle(x, y, items)
                 if idx is not None:
-                    pts.pop(idx)
+                    items.pop(idx)
                     self._commit()
             return
         if event.button() != Qt.LeftButton:
             return
-        pts = self._lane_points(create=True)
-        if pts is None:
+        items = self._items(create=True)
+        if items is None:
             return
-        idx = self._find_handle(x, y, pts)
+        idx = self._find_handle(x, y, items)
         if idx is None:
-            # Add a point and grab it for immediate click-drag placement.  The
-            # edit is persisted once on release (mutate-live, commit-on-release),
-            # so a plain click and a click-drag each fire exactly one notify.
+            # Add and grab it for immediate click-drag; persist once on release.
             pat = self.parent_roll._get_edit_pattern()
             beat = max(0.0, self.parent_roll._snap(self._x_to_beat(x)))
             if pat:
                 beat = min(beat, pat.length)
-            pts.append([beat, self._y_to_value(y)])
-            pts.sort(key=lambda p: p[0])
-            idx = next((i for i, p in enumerate(pts) if p[0] == beat), len(pts) - 1)
+            val = self._y_to_value(y)
+            if self._kind() == 'events' and val <= 0.02:
+                val = 0.8  # a click near the floor still means "a coup here"
+            items.append([beat, val])
+            items.sort(key=lambda p: p[0])
+            idx = next((i for i, p in enumerate(items) if p[0] == beat), len(items) - 1)
         self._drag_idx = idx
         self.update()
 
     def mouseMoveEvent(self, event):
         x, y = event.pos().x(), event.pos().y()
-        pts = self._lane_points()
-        if pts is None:
+        items = self._items()
+        if items is None:
             return
         if self._drag_idx is not None and self._editable():
-            if 0 <= self._drag_idx < len(pts):
+            if 0 <= self._drag_idx < len(items):
                 pat = self.parent_roll._get_edit_pattern()
                 beat = self.parent_roll._snap(self._x_to_beat(x))
                 hi = pat.length if pat else beat
-                pts[self._drag_idx][0] = max(0.0, min(hi, beat))
-                pts[self._drag_idx][1] = self._y_to_value(y)
+                items[self._drag_idx][0] = max(0.0, min(hi, beat))
+                items[self._drag_idx][1] = self._y_to_value(y)
                 self.update()
         else:
             old = self._hover_idx
-            self._hover_idx = self._find_handle(x, y, pts)
+            self._hover_idx = self._find_handle(x, y, items)
             if old != self._hover_idx:
                 self.update()
 
     def mouseReleaseEvent(self, event):
         if self._drag_idx is not None:
-            pts = self._lane_points()
-            if pts:
-                pts.sort(key=lambda p: p[0])
+            items = self._items()
+            if items:
+                items.sort(key=lambda p: p[0])
             self._drag_idx = None
             self._commit()
 
     def _commit(self):
-        # Drop an emptied lane rather than persisting an empty dict, then notify
-        # once (snapshot for undo + engine schedule rebuild via the P3 wire).
         pat = self.parent_roll._get_edit_pattern()
         if pat:
             lane = pat.expression.get(self._lane_name())
-            if lane is not None and not lane.get('points'):
+            if lane is not None and not lane.get(self._items_key()):
                 pat.expression.pop(self._lane_name(), None)
         self.parent_roll.state.notify('expression_edit')
         self.update()
@@ -2861,9 +2886,9 @@ class ExpressionLaneWidget(QWidget):
         w = self.width()
         painter.fillRect(self.rect(), QColor('#12121f'))
         for frac, col in ((1.0, '#2a2a4a'), (0.5, '#20203a'), (0.0, '#2a2a4a')):
-            y = self._value_to_y(frac)
+            yy = self._value_to_y(frac)
             painter.setPen(QPen(QColor(col), 0.5))
-            painter.drawLine(0, y, w, y)
+            painter.drawLine(0, yy, w, yy)
 
         pat = self.parent_roll._get_edit_pattern()
         if not pat:
@@ -2871,44 +2896,65 @@ class ExpressionLaneWidget(QWidget):
         length = pat.length or 1.0
         variation = self.parent_roll._is_variation_mode()
         lane = pat.expression.get(self._lane_name())
-        pts = (lane or {}).get('points') or []
+        items = (lane or {}).get(self._items_key()) or []
 
-        def draw_curve(points, color, width, handles):
-            if points:
-                cps = sorted([(float(p[0]), float(p[1]), 'linear') for p in points],
-                             key=lambda t: t[0])
-                steps = max(32, int(length * 16))
-                prev = None
-                painter.setPen(QPen(QColor(color), width))
-                for i in range(steps + 1):
-                    t = i / steps * length
-                    v = interpolate_curve(cps, t, length, 0.0)
-                    xx, yy = self._beat_to_x(t), self._value_to_y(v)
-                    if prev is not None:
-                        painter.drawLine(prev[0], prev[1], xx, yy)
-                    prev = (xx, yy)
-            if handles:
-                # Iterate the live list order so indices match drag/hover state.
-                for idx, p in enumerate(points):
-                    px, py = self._beat_to_x(p[0]), self._value_to_y(p[1])
-                    if self._drag_idx == idx:
-                        c, s = QColor('#fee440'), 6
-                    elif self._hover_idx == idx:
-                        c, s = QColor('#6ab6ff'), 5
-                    else:
-                        c, s = QColor(color), 4
-                    painter.setPen(QPen(QColor('#000'), 1))
-                    painter.setBrush(c)
-                    painter.drawEllipse(px - s, py - s, s * 2, s * 2)
-
+        editable = not variation
         painter.setFont(QFont('Segoe UI', 7))
-        if variation:
-            draw_curve(pts, '#6a6a8a', 1, handles=False)
-            painter.setPen(QColor('#6a6a8a'))
-            painter.drawText(6, 13, f'{self._lane_name()} (parent — edit on base pattern)')
+        if self._kind() == 'events':
+            self._paint_events(painter, items, length, editable)
         else:
-            draw_curve(pts, '#00f5d4', 2, handles=True)
+            self._paint_curve(painter, items, length, editable)
+
+        label = self._lane_name()
+        if variation:
+            painter.setPen(QColor('#6a6a8a'))
+            painter.drawText(6, 13, f'{label} (parent — edit on base pattern)')
+        else:
             painter.setPen(QColor('#55557a'))
-            painter.drawText(6, 13, self._lane_name())
+            painter.drawText(6, 13, label)
 
+    def _paint_curve(self, painter, points, length, editable):
+        color = '#00f5d4' if editable else '#6a6a8a'
+        if points:
+            cps = sorted([(float(p[0]), float(p[1]), 'linear') for p in points],
+                         key=lambda t: t[0])
+            steps = max(32, int(length * 16))
+            prev = None
+            painter.setPen(QPen(QColor(color), 2 if editable else 1))
+            for i in range(steps + 1):
+                t = i / steps * length
+                v = interpolate_curve(cps, t, length, 0.0)
+                xx, yy = self._beat_to_x(t), self._value_to_y(v)
+                if prev is not None:
+                    painter.drawLine(prev[0], prev[1], xx, yy)
+                prev = (xx, yy)
+        if editable:
+            for idx, p in enumerate(points):
+                px, py = self._beat_to_x(p[0]), self._value_to_y(p[1])
+                if self._drag_idx == idx:
+                    c, s = QColor('#fee440'), 6
+                elif self._hover_idx == idx:
+                    c, s = QColor('#6ab6ff'), 5
+                else:
+                    c, s = QColor(color), 4
+                painter.setPen(QPen(QColor('#000'), 1))
+                painter.setBrush(c)
+                painter.drawEllipse(px - s, py - s, s * 2, s * 2)
 
+    def _paint_events(self, painter, events, length, editable):
+        base_col = '#ff5d73' if editable else '#7a5a66'  # coup = warm/percussive
+        y0 = self._value_to_y(0.0)
+        for idx, p in enumerate(events):
+            px = self._beat_to_x(p[0])
+            py = self._value_to_y(p[1])
+            if editable and self._drag_idx == idx:
+                col = QColor('#fee440')
+            elif editable and self._hover_idx == idx:
+                col = QColor('#ffa1ad')
+            else:
+                col = QColor(base_col)
+            painter.setPen(QPen(col, 2))
+            painter.drawLine(px, y0, px, py)          # the stem (height=strength)
+            painter.setPen(QPen(QColor('#000'), 1))
+            painter.setBrush(col)
+            painter.drawEllipse(px - 4, py - 4, 8, 8)  # cap

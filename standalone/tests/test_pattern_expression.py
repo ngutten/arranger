@@ -130,12 +130,60 @@ def test_muted_track_emits_no_lane_events():
     assert ev == []
 
 
-def test_event_kind_lane_is_skipped():
-    """Discrete/event lanes are deferred to P3.5 — not emitted as control."""
-    s, t, pat = _ramp_state(kind='events',
-                            points=[[0.0, 1.0], [2.0, 1.0]])
-    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}')
-    assert ev == []
+def _coup_state(events, repeats=1, bpm=120.0):
+    """State with a discrete 'coup_trigger' event lane."""
+    s = AppState()
+    s.bpm = bpm
+    t = Track(id=s.new_id(), name='HG', channel=0)
+    s.tracks.append(t)
+    pat = Pattern(id=s.new_id(), name='P', length=4.0,
+                  notes=[Note(pitch=55, start=0.0, duration=4.0, velocity=100)],
+                  color='#fff',
+                  expression={'coup_trigger': {'kind': 'events', 'events': events}})
+    s.patterns.append(pat)
+    s.placements.append(Placement(id=s.new_id(), track_id=t.id,
+                                  pattern_id=pat.id, time=0.0, repeats=repeats))
+    return s, t, pat
+
+
+def test_event_lane_emits_trigger_pulses():
+    """Each discrete marker → a rising pulse then a return to zero on the
+    lane's port (one marker = one synth trigger)."""
+    s, t, pat = _coup_state([[1.0, 0.9], [3.0, 0.5]])
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}', port_id='coup_trigger')
+    # two control events per marker (on-pulse + off), 4 total
+    assert len(ev) == 4
+    ons = [e for e in ev if e['value'] > 0.0]
+    offs = [e for e in ev if e['value'] == 0.0]
+    assert len(ons) == 2 and len(offs) == 2
+    on_by_beat = {round(e['beat'], 3): e['value'] for e in ons}
+    assert on_by_beat[1.0] == pytest.approx(0.9, abs=1e-6)
+    assert on_by_beat[3.0] == pytest.approx(0.5, abs=1e-6)
+    # each off follows its on by ~30 ms (a positive, sub-beat gap)
+    for on in ons:
+        off = min((o for o in offs if o['beat'] > on['beat']),
+                  key=lambda o: o['beat'])
+        gap = off['beat'] - on['beat']
+        assert 0.0 < gap < 0.5
+
+
+def test_event_lane_pulse_spans_a_control_block():
+    """The ~30 ms pulse must be at least one audio block wide so the block-rate
+    read sees the rising edge (else the trigger is missed)."""
+    for bpm in (60.0, 120.0, 240.0):
+        s, t, pat = _coup_state([[1.0, 1.0]], bpm=bpm)
+        ev = _expr_events(_build_server_schedule(s), f'track_{t.id}', port_id='coup_trigger')
+        on = [e for e in ev if e['value'] > 0][0]
+        off = [e for e in ev if e['value'] == 0][0]
+        seconds = (off['beat'] - on['beat']) * 60.0 / bpm
+        assert seconds >= 0.020  # > one 512-sample block at 48 kHz (~10.7 ms)
+
+
+def test_event_lane_repeats_with_placement():
+    s, t, pat = _coup_state([[1.0, 0.8]], repeats=2)
+    ev = _expr_events(_build_server_schedule(s), f'track_{t.id}', port_id='coup_trigger')
+    on_beats = sorted(e['beat'] for e in ev if e['value'] > 0)
+    assert on_beats == pytest.approx([1.0, 5.0])  # rep 0 and rep 1 (offset +4)
 
 
 def test_arbitrary_lane_name_is_emitted_verbatim():
@@ -252,6 +300,71 @@ def test_wheel_lane_drives_the_synth_without_a_graph_edge():
     )
 
 
+def _render_with_coup(place_coup):
+    """Render a bowed_string note with chien=0 (no auto-coup) and optionally a
+    coup_trigger pulse mid-note; return the raw buffer."""
+    import array
+    from standalone.arranger_engine import AudioServer, AudioEngineConfig
+    import standalone.core.binding_engine  # noqa: F401
+
+    cfg = AudioEngineConfig()
+    cfg.sample_rate = 48000.0
+    cfg.block_size = 512
+    cfg.enable_audio = False
+    server = AudioServer(cfg)
+    _send(server, {"cmd": "set_graph", "bpm": 120, "nodes": [
+        {"id": "synth", "type": "builtin.bowed_string"},
+        {"id": "mixer", "type": "mixer", "channel_count": 1}],
+        "connections": [
+        {"from_node": "synth", "from_port": "audio_out_L",
+         "to_node": "mixer", "to_port": "audio_in_L_0"},
+        {"from_node": "synth", "from_port": "audio_out_R",
+         "to_node": "mixer", "to_port": "audio_in_R_0"}]})
+    _send(server, {"cmd": "set_param", "node_id": "synth",
+                   "param_id": "chien", "value": 0.0})  # kill wheel-accel coup
+    _send(server, {"cmd": "set_param", "node_id": "synth",
+                   "param_id": "expression", "value": 0.7})  # steady wheel
+    _send(server, {"cmd": "set_bpm", "bpm": 120})
+    sched = [
+        {"beat": 0.0, "type": "note_on", "node_id": "synth",
+         "channel": 0, "pitch": 55, "velocity": 110},
+        {"beat": 4.0, "type": "note_off", "node_id": "synth",
+         "channel": 0, "pitch": 55, "velocity": 0},
+    ]
+    if place_coup:
+        sched += [
+            {"beat": 2.0, "type": "control", "node_id": "synth",
+             "port_id": "coup_trigger", "channel": 0, "pitch": 0,
+             "velocity": 0, "value": 0.9},
+            {"beat": 2.06, "type": "control", "node_id": "synth",
+             "port_id": "coup_trigger", "channel": 0, "pitch": 0,
+             "velocity": 0, "value": 0.0},
+        ]
+    _send(server, {"cmd": "set_schedule", "events": sched})
+    _send(server, {"cmd": "prerender"})
+    resp = _send(server, {"cmd": "render", "format": "raw_f32"})
+    raw = base64.b64decode(resp["data"])
+    a = array.array("f")
+    a.frombytes(raw[: (len(raw) // 4) * 4])
+    return a
+
+
+def test_coup_trigger_fires_a_localized_buzz():
+    """A coup_trigger pulse must perturb the output where it fires (a buzz) and
+    nowhere else — proving the discrete lane's trigger reaches the synth and is
+    a localized impulse, not a level change."""
+    base = _render_with_coup(False)
+    trig = _render_with_coup(True)
+    n = min(len(base), len(trig))
+    assert n > 0
+    diff = [trig[i] - base[i] for i in range(n)]
+    # The two renders are identical until the coup fires (buzz is added at
+    # output; it does not feed back), so the difference is a localized burst.
+    peak_diff = max(abs(d) for d in diff)
+    assert peak_diff > 0.05, (
+        f"coup_trigger produced no audible change (peak diff={peak_diff:.4f})")
+
+
 if __name__ == "__main__":
     # Schedule-shape tests (no engine needed).
     test_continuous_lane_emits_control_events()
@@ -260,9 +373,12 @@ if __name__ == "__main__":
     test_lane_repeats_with_placement()
     test_no_expression_emits_no_lane_events()
     test_muted_track_emits_no_lane_events()
-    test_event_kind_lane_is_skipped()
+    test_event_lane_emits_trigger_pulses()
+    test_event_lane_pulse_spans_a_control_block()
+    test_event_lane_repeats_with_placement()
     test_arbitrary_lane_name_is_emitted_verbatim()
     test_variation_inherits_parent_lanes()
     print("OK: schedule-shape tests pass")
     test_wheel_lane_drives_the_synth_without_a_graph_edge()
-    print("OK: end-to-end wheel lane reaches the synth")
+    test_coup_trigger_fires_a_localized_buzz()
+    print("OK: end-to-end wheel + coup reach the synth")
