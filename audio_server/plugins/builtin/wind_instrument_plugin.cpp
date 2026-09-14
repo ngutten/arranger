@@ -104,6 +104,10 @@ struct WindExt {
 
     // Per-note register/overblow override: -1 use block param, else 0/1.
     int   register_mode = -1;
+    // Continuous-overblow latch: whether the air-speed gesture has pushed this
+    // voice into the upper register.  Hysteretic (see process) so a curve that
+    // hovers near the threshold doesn't flip-flop.
+    bool  overblown = false;
     // Per-note multiplier on the breath-attack time (from the "attack" attr).
     float attack_mul = 1.0f;
 
@@ -193,9 +197,15 @@ public:
               PluginPortType::Control, PortRole::Input,
               ControlHint::Continuous, 0.04f, 0.0f, 0.5f },
 
-            { "register", "Overblow", "Force the upper register (octave / 12th).",
+            { "register", "Register", "Force the upper register for a whole note "
+              "(octave, or a 12th on the clarinet).",
               PluginPortType::Control, PortRole::Input,
               ControlHint::Toggle, 0.0f, 0.0f, 1.0f, 1.0f },
+            { "overblow", "Overblow", "Continuous air-speed gesture: sweep up to "
+              "crack a sounding note into the upper register (octave / 12th). "
+              "Separate from Breath; drive it from an expression curve.",
+              PluginPortType::Control, PortRole::Input,
+              ControlHint::Continuous, 0.0f, 0.0f, 1.0f, 0.0f },
 
             // --- Hidden / advanced ---
             { "reed_stiffness", "Reed Stiffness", "Reed-table slope magnitude.",
@@ -222,9 +232,9 @@ public:
 
         d.note_attrs = {
             standard_attack_attr(),
-            NoteAttrDecl{ "register", "Overblow",
-                "Per-note overblow; forces the upper register for this note.",
-                ControlHint::Categorical, 0.0f, 0.0f, 1.0f, {"Normal", "Overblow"} },
+            NoteAttrDecl{ "register", "Register",
+                "Per-note register; forces the upper register for this note.",
+                ControlHint::Categorical, 0.0f, 0.0f, 1.0f, {"Normal", "Upper"} },
         };
         d.config_params = { standard_attr_remap_param() };
         return d;
@@ -278,6 +288,7 @@ public:
             e.register_mode = static_cast<int>(*r);
         else
             e.register_mode = -1;
+        e.overblown = false;   // start each note in the fundamental register
 
         // Per-note "attack" attr scales this voice's BREATH attack time — the
         // perceptually meaningful onset on a wind instrument (the ADSR here is
@@ -345,6 +356,11 @@ public:
         const float vib_rate     = ctrl("vibrato_rate", 5.5f);
         const float vib_depth    = ctrl("vibrato_depth", 0.04f);
         const int   register_blk = (int)ctrl("register", 0.0f);
+        // Continuous overblow: the air-speed gesture, separate from breath.  A
+        // curve swept up past the threshold cracks the note into the upper mode
+        // (octave, or a 12th on the clarinet); near the threshold it destabilises
+        // (a breathy multiphonic edge) before it snaps.  0 = never overblow.
+        const float overblow     = std::clamp(ctrl("overblow", 0.0f), 0.0f, 1.0f);
         const float reed_stiff   = std::clamp(ctrl("reed_stiffness", 0.55f), 0.1f, 1.0f);
         const float lip_q        = std::clamp(ctrl("lip_q", 4.0f), 1.0f, 12.0f);
         const float glide        = std::clamp(ctrl("glide", 0.05f), 0.0f, 1.0f);
@@ -410,6 +426,20 @@ public:
 
             const int reg = (e.register_mode >= 0) ? e.register_mode : register_blk;
 
+            // Continuous-overblow gesture → hysteretic upper-register latch and
+            // a crossover instability.  Push the curve past 0.55 to crack up,
+            // ease back below 0.45 to drop; the band between is the unstable
+            // edge a real overblown note rides.  The discrete register (toggle /
+            // per-note attr) still forces the upper mode regardless.
+            if      (overblow >= 0.55f) e.overblown = true;
+            else if (overblow <= 0.45f) e.overblown = false;
+            const bool up = (reg != 0) || e.overblown;
+            // A breathy multiphonic hiss that peaks at the threshold and dies
+            // away from it, so the change reads as a crack rather than a clean
+            // flip.  ~0 unless the gesture is passing through the crossover.
+            const float ob_d  = overblow - 0.5f;
+            const float crack = std::exp(-(ob_d * ob_d) / (2.0f * 0.07f * 0.07f));
+
             // Brass output formant: a fixed resonant band-pass (~1.4 kHz — the
             // "brass formant" from the bore flare / bell) applied to the brass
             // OUTPUT for its metallic colour.  Brass is driven by the same
@@ -447,17 +477,18 @@ public:
                 e.vib_phase += vib_inc;
                 if (e.vib_phase > 2.0f * (float)M_PI) e.vib_phase -= 2.0f * (float)M_PI;
                 float vib   = vib_depth * std::sin(e.vib_phase);
-                float turb  = noise_amt * xorshift_float(e.rng);
+                // Extra turbulence at the overblow crossover — the airy "crack".
+                float turb  = (noise_amt + 0.35f * crack) * xorshift_float(e.rng);
                 float breath = e.breath * breath_max * (1.0f + vib) + turb * e.breath;
 
                 // --- Bore tuning: glide the delay length toward target ---
                 float p  = VoiceManager<WindExt>::interpolated_pitch(v, i, N);
                 float f0 = pitch_to_freq(p);
-                if (reg && (model == MODEL_FLUTE || model == MODEL_BRASS))
+                if (up && (model == MODEL_FLUTE || model == MODEL_BRASS))
                     f0 *= 2.0f;                         // flute/brass overblow: octave
-                else if (reg && (model == MODEL_CLARINET))
+                else if (up && (model == MODEL_CLARINET))
                     f0 *= 3.0f;                          // clarinet overblows a 12th
-                else if (reg && (model == MODEL_SAX))
+                else if (up && (model == MODEL_SAX))
                     f0 *= 2.0f;                          // conical sax: octave
                 e.f0 = f0;
 
