@@ -83,6 +83,19 @@ class TrackPanel(QFrame):
         switches to a node-params view; otherwise it shows the arrangement-side
         track/clip/beat sections.
         """
+        # Rebuilding tears every section's widgets down (deleteLater + emptied
+        # layout, so the frame momentarily collapses) and then repopulates them.
+        # Without suppressing paints, Qt renders the half-emptied intermediate
+        # state first and the panel visibly flickers "cut-down, then expands".
+        # Disable updates across the whole rebuild so only the final layout
+        # paints, once.
+        self.setUpdatesEnabled(False)
+        try:
+            self._refresh_body()
+        finally:
+            self.setUpdatesEnabled(True)
+
+    def _refresh_body(self):
         node = getattr(self.app, 'sel_graph_node', None)
         if node is not None:
             for f in self._arrange_frames:

@@ -537,8 +537,21 @@ class PianoRoll(QFrame):
             attrs = note_attrs_in_graph(getattr(self.state, 'signal_graph', None))
         except Exception:
             attrs = []
-        # Skip the rebuild (and its signal churn) when the lane set is unchanged.
-        sig = tuple(a['id'] for a in attrs)
+        # Expression lanes are offered *contextually*: a lane shows only if the
+        # synth on the preview render path actually declares its control port
+        # (binding is by name) OR the pattern already carries content in it (so
+        # existing data is never hidden, even on a non-matching render path).
+        from ..core.expression_lanes import (STANDARD_CURVE_LANES,
+                                             preview_control_ports)
+        ports = preview_control_ports(self.state)
+        content = self._expr_lanes_with_content()
+        show_expr = lambda key: key in ports or key in content
+        # Skip the rebuild (and its signal churn) when the offered lane set is
+        # unchanged — folds in the note-attr lanes, the render-path control
+        # ports, and which expr lanes carry content so a synth swap or a first
+        # drawn point re-derives the dropdown.
+        sig = (tuple(a['id'] for a in attrs),
+               tuple(sorted(ports)), tuple(sorted(content)))
         if sig == getattr(self, '_lane_sig', None):
             return
         self._lane_sig = sig
@@ -551,18 +564,19 @@ class PianoRoll(QFrame):
         for a in attrs:
             cb.addItem(a.get('display_name', a['id']), a['id'])
         # Tier-1 universal expression lane — a continuous curve carried on the
-        # pattern (Pattern.expression).  Always offered; a synth that doesn't
-        # consume 'expression' simply ignores it (the routing is a no-op).
-        cb.addItem('✦ Expression', 'expr:curve:expression')
+        # pattern (Pattern.expression), driving the synth's 'expression' input.
+        if show_expr('expression'):
+            cb.addItem('✦ Expression', 'expr:curve:expression')
         # Discrete coup lane — one marker fires one hurdy-gurdy coup (buzz) via
         # the synth's coup_trigger input.  Levels are the wrong tool for an
         # impulse, so coups get their own event lane.
-        cb.addItem('✦ Coup', 'expr:events:coup_trigger')
+        if show_expr('coup_trigger'):
+            cb.addItem('✦ Coup', 'expr:events:coup_trigger')
         # Tier-2 secondary vocab: continuous lanes → a synth control port, each
         # with an editable musical range (see core/expression_lanes.py).
-        from ..core.expression_lanes import STANDARD_CURVE_LANES
         for d in STANDARD_CURVE_LANES:
-            cb.addItem(d['display'], f"expr:curve:{d['key']}")
+            if show_expr(d['key']):
+                cb.addItem(d['display'], f"expr:curve:{d['key']}")
         # Restore selection if still present
         want = self._active_lane
         idx = cb.findData(want)
@@ -576,6 +590,18 @@ class PianoRoll(QFrame):
 
     def _is_expr_lane(self):
         return str(self._active_lane).startswith('expr:')
+
+    def _expr_lanes_with_content(self):
+        """Set of expression-lane keys the edited pattern actually carries data
+        in (a non-empty points/events list).  Such a lane is always offered in
+        the dropdown regardless of the render path, so drawn data is reachable.
+        Keys match the control-port ids used by ``preview_control_ports``."""
+        pat = self._get_edit_pattern()
+        out = set()
+        for name, lane in (getattr(pat, 'expression', None) or {}).items():
+            if isinstance(lane, dict) and (lane.get('points') or lane.get('events')):
+                out.add(name)
+        return out
 
     def _update_lane_widgets(self):
         """Show the expression-curve strip or the velocity/attr strip — only

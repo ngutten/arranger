@@ -30,6 +30,11 @@ from PySide6.QtGui import QMouseEvent  # noqa: E402
 from standalone.state import AppState, Track, Pattern, Note  # noqa: E402
 import standalone.core.binding_engine  # noqa: F401,E402  (loads plugins → lane opts)
 from standalone.ui.piano_roll import PianoRoll  # noqa: E402
+from standalone.graph_editor import graph_model as gm  # noqa: E402
+from standalone.graph_editor.graph_model import (  # noqa: E402
+    GraphModel, GraphNode, GraphConnection)
+import json  # noqa: E402
+from standalone.arranger_engine import AudioServer, AudioEngineConfig  # noqa: E402
 
 
 class _StubApp:
@@ -46,12 +51,46 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-def _make_roll(points, lane_data='expr:curve:expression', expression=None):
+@pytest.fixture(scope="module", autouse=True)
+def _descriptors(qapp):
+    """Populate graph_model's descriptor cache from the live engine, exactly as
+    BindingEngine does at startup.  Contextual lane offering reads the render
+    path's control PORTS, so a node's ports() must resolve to a real descriptor.
+    Autouse so every lane test sees the same synth vocabulary the app does."""
+    srv = AudioServer(AudioEngineConfig())
+    resp = json.loads(srv.handle(json.dumps({"cmd": "list_registered_plugins"})))
+    gm.set_plugin_descriptors(resp.get("plugins", []))
+
+
+def _wire_synth(s, track, synth='builtin.bowed_string'):
+    """Give ``track`` a signal-graph render path through ``synth`` so the piano
+    roll's contextual lane gate resolves that synth's control ports.  Mirrors
+    the real routing: track_source --MIDI--> instrument.events_in."""
+    sg = s.signal_graph or GraphModel()
+    src_id = f"track_{track.id}"
+    inst_id = f"{synth.split('.')[-1]}_node"
+    sg.add_node(GraphNode(node_type='track_source', node_id=src_id))
+    sg.add_node(GraphNode(node_type=synth, node_id=inst_id))
+    sg.connections.append(GraphConnection(
+        from_node=src_id, from_port='events_out',
+        to_node=inst_id, to_port='events_in'))
+    s.signal_graph = sg
+    return inst_id
+
+
+def _make_roll(points, lane_data='expr:curve:expression', expression=None,
+               synth='builtin.bowed_string'):
     host = _StubApp()
     s = host.state
     s.bpm = 120.0
     t = Track(id=s.new_id(), name='HG', channel=0)
     s.tracks.append(t)
+    s.sel_trk = t.id
+    # Route the track through a synth so the contextual lane gate offers that
+    # synth's expression lanes even before any curve is drawn.  Tests that want
+    # to exercise the *gate* itself pass synth=None (no expressive render path).
+    if synth is not None:
+        _wire_synth(s, t, synth)
     if expression is None:
         expression = {'expression': {'kind': 'curve', 'points': points}}
     pat = Pattern(id=s.new_id(), name='Drone', length=4.0,
@@ -325,6 +364,79 @@ def test_variation_velocity_hidden_on_base_pattern(qapp):
     pr, s, pat = _make_roll([[0.0, 0.5]], lane_data='expr:curve:expression')
     assert not pr._is_variation_mode()
     assert not pr.var_vel_gain_sb.isVisibleTo(pr)
+
+
+# --------------------------------------------------------------------------
+# Contextual lane offering — a synth-specific lane appears only when the
+# preview render path declares its control port, OR the pattern already
+# carries content in it.  New plugin-specific lanes get this for free.
+# --------------------------------------------------------------------------
+
+def test_hg_lanes_hidden_when_render_path_is_non_expressive(qapp):
+    """A fluidsynth render path declares no control ports, so the hurdy-gurdy
+    lanes (bow_position/brightness/coup, and the universal expression) are not
+    offered — the reported bug (HG lanes cluttering every synth) is fixed."""
+    pr, s, pat = _make_roll([], expression={}, synth='builtin.fluidsynth')
+    assert pr.lane_cb.findData('velocity') >= 0            # always present
+    for missing in ('expr:curve:expression', 'expr:events:coup_trigger',
+                    'expr:curve:bow_position', 'expr:curve:brightness',
+                    'expr:curve:vibrato_depth', 'expr:curve:bow_force'):
+        assert pr.lane_cb.findData(missing) < 0, missing
+
+
+def test_hg_lanes_shown_when_render_path_is_bowed_string(qapp):
+    """The bowed_string render path declares all of them, so every lane shows
+    even before any curve is drawn."""
+    pr, s, pat = _make_roll([], expression={}, synth='builtin.bowed_string')
+    for present in ('expr:curve:expression', 'expr:events:coup_trigger',
+                    'expr:curve:bow_position', 'expr:curve:brightness',
+                    'expr:curve:vibrato_depth', 'expr:curve:bow_force'):
+        assert pr.lane_cb.findData(present) >= 0, present
+
+
+def test_wind_instrument_offers_only_its_own_lanes(qapp):
+    """Generality: wind_instrument declares brightness + vibrato_depth but not
+    bow_position/bow_force/coup — so it gets exactly those lanes, no HG-only
+    ones.  This is the "plugin-specific lanes for other synths" path."""
+    pr, s, pat = _make_roll([], expression={}, synth='builtin.wind_instrument')
+    assert pr.lane_cb.findData('expr:curve:brightness') >= 0
+    assert pr.lane_cb.findData('expr:curve:vibrato_depth') >= 0
+    assert pr.lane_cb.findData('expr:curve:overblow') >= 0   # wind declares it
+    assert pr.lane_cb.findData('expr:curve:bow_position') < 0
+    assert pr.lane_cb.findData('expr:curve:bow_force') < 0
+    assert pr.lane_cb.findData('expr:events:coup_trigger') < 0
+
+
+def test_overblow_lane_hidden_on_non_wind_synth(qapp):
+    """Overblow is wind-specific: the bowed_string render path doesn't declare
+    an 'overblow' control port, so the lane isn't offered there."""
+    pr, s, pat = _make_roll([], expression={}, synth='builtin.bowed_string')
+    assert pr.lane_cb.findData('expr:curve:overblow') < 0
+
+
+def test_lane_with_content_shown_despite_unsupported_render_path(qapp):
+    """A lane that already carries content is always offered, so a pattern
+    authored on a hurdy-gurdy and later routed to a non-expressive synth never
+    loses access to its drawn data."""
+    pr, s, pat = _make_roll(
+        [], expression={'bow_position': {'kind': 'curve', 'min': 0.11,
+                                         'max': 0.20, 'points': [[0.0, 0.5]]}},
+        synth='builtin.fluidsynth')
+    # bow_position has content → offered; brightness (empty, unsupported) → not.
+    assert pr.lane_cb.findData('expr:curve:bow_position') >= 0
+    assert pr.lane_cb.findData('expr:curve:brightness') < 0
+
+
+def test_lane_set_re_derives_on_synth_swap(qapp):
+    """The dropdown rebuild signature folds in the render-path ports, so
+    swapping the track's synth re-offers the right lanes on the next refresh."""
+    pr, s, pat = _make_roll([], expression={}, synth='builtin.fluidsynth')
+    assert pr.lane_cb.findData('expr:curve:bow_position') < 0
+    # Repoint the track at a bowed_string render path and refresh.
+    s.signal_graph = None
+    _wire_synth(s, s.find_track(s.sel_trk), 'builtin.bowed_string')
+    pr.refresh()
+    assert pr.lane_cb.findData('expr:curve:bow_position') >= 0
 
 
 if __name__ == "__main__":

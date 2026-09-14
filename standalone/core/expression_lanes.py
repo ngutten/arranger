@@ -21,6 +21,9 @@ STANDARD_CURVE_LANES = [
     {'key': 'brightness',    'display': 'Brightness',    'min': 0.0,  'max': 1.0},
     {'key': 'vibrato_depth', 'display': 'Vibrato Depth', 'min': 0.0,  'max': 0.30},
     {'key': 'bow_force',     'display': 'Bow Force',     'min': 0.30, 'max': 1.0},
+    # Wind-instrument overblow: a continuous air-speed gesture; sweeping the
+    # curve past ~0.5 cracks the note into the upper register.  Full 0..1 span.
+    {'key': 'overblow',      'display': 'Overblow',      'min': 0.0,  'max': 1.0},
 ]
 
 _BY_KEY = {d['key']: d for d in STANDARD_CURVE_LANES}
@@ -36,3 +39,41 @@ def default_range(key):
 def is_ranged_lane(key):
     """True for Tier-2 lanes that expose an editable min/max range."""
     return key in _BY_KEY
+
+
+def preview_control_ports(state):
+    """Control-input port ids reachable on the pattern-preview render path.
+
+    Preview (``ops.playback.build_pattern_preview``) plays the selected pattern
+    on the selected track, so the synth(s) that would actually *consume* an
+    expression lane are those downstream of ``track_<sel_trk>`` in the signal
+    graph.  Binding is by name (a lane key == the control port id it drives), so
+    this set is exactly the expression lanes that render path can hear — the
+    piano-roll uses it to decide which lanes to offer contextually.
+
+    Returns an empty set when nothing is resolvable (no graph, no track
+    selected, or a walk/descriptor error); callers then fall back to showing
+    only lanes that already carry content, so existing data is never hidden.
+    """
+    try:
+        from .binding_engine import _instrument_nodes_for_track
+        from ..graph_editor.graph_model import PortType
+    except Exception:
+        return set()
+    sg = getattr(state, 'signal_graph', None)
+    trk = getattr(state, 'sel_trk', None)
+    if sg is None or trk is None:
+        return set()
+    ports = set()
+    for nid in _instrument_nodes_for_track(state, trk):
+        node = sg.get_node(nid)
+        if node is None:
+            continue
+        try:
+            pdefs = node.ports()
+        except Exception:
+            continue
+        for p in pdefs:
+            if p.ptype == PortType.CONTROL and not p.is_output:
+                ports.add(p.port_id)
+    return ports
