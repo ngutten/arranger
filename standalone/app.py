@@ -136,7 +136,25 @@ class App(QMainWindow):
         
         # Connect state observer — must be after _init_state so engine exists
         self.state.on_change(self._on_state_change)
-        
+
+        # Opt-in UI instrumentation (ARRANGER_UI_DEBUG=1) — measures refresh
+        # frequency, inspector rebuild churn, and per-region repaint counts so
+        # flicker can be diagnosed from data instead of guesswork.
+        from .ui import ui_debug
+        self._ui_debug = ui_debug
+        self._refresh_count = 0
+        self._notify_log = []          # sources coalesced since the last refresh
+        self._ui_probe = None
+        if ui_debug.ENABLED:
+            from PySide6.QtWidgets import QApplication
+            self._ui_probe = ui_debug.UIProbe()
+            QApplication.instance().installEventFilter(self._ui_probe)
+            self._ui_probe.watch(self.inspector_dock, "inspector")
+            self._ui_probe.watch(self.workspace_stack, "editor")
+            if getattr(self, "mixer_dock", None) is not None:
+                self._ui_probe.watch(self.mixer_dock, "mixer")
+            ui_debug.log("UI debug instrumentation ON")
+
         # Capture initial state for undo
         self._push_undo("init")
         
@@ -927,6 +945,9 @@ class App(QMainWindow):
         # call state.notify(), so they don't trip this.
         self.sel_graph_node = None
 
+        if self._ui_debug.ENABLED:
+            self._notify_log.append(source)
+
         # Mark engine dirty so schedule rebuilds on next audio callback
         if self.engine and self.state.playing:
             self.engine.mark_dirty()
@@ -960,7 +981,25 @@ class App(QMainWindow):
     def _do_deferred_refresh(self):
         """Execute the coalesced refresh."""
         self._refresh_pending = False
-        self._refresh_all()
+        if not self._ui_debug.ENABLED:
+            self._refresh_all()
+            return
+        # Instrumented path: report what triggered this refresh, how long it
+        # took, and — after the deferred layout/paint settles — how many times
+        # each region actually repainted.
+        self._refresh_count += 1
+        n = self._refresh_count
+        sources = self._notify_log
+        self._notify_log = []
+        insp_before = self._ui_debug.count_widgets(self.track_panel)
+        with self._ui_debug.Timer(f"refresh #{n} (from {sources})"):
+            self._refresh_all()
+        insp_after = self._ui_debug.count_widgets(self.track_panel)
+        self._ui_debug.log(
+            f"refresh #{n}: inspector widgets {insp_before}->{insp_after}")
+        if self._ui_probe is not None:
+            QTimer.singleShot(
+                80, lambda n=n: self._ui_probe.dump(f"after refresh #{n}"))
 
     def _refresh_all(self):
         """Refresh all UI components from current state."""
