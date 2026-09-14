@@ -92,6 +92,20 @@ class TrackPanel(QFrame):
         self.setUpdatesEnabled(False)
         try:
             self._refresh_body()
+            # Settle the layout synchronously while paints are still suppressed.
+            # Otherwise the panel paints once on the pending (pre-settle) geometry
+            # and again when the deferred LayoutRequest resolves — the sections
+            # below visibly jump down then back up (e.g. the Automation box).
+            # Each section is a QGroupBox with its OWN layout, and the deferred
+            # request is usually inside one of those, so settle them first, then
+            # the outer column.
+            for frame in (self._arrange_frames + [self.node_frame]):
+                fl = frame.layout()
+                if fl is not None:
+                    fl.activate()
+            lay = self.inner.layout()
+            if lay is not None:
+                lay.activate()
         finally:
             self.setUpdatesEnabled(True)
 
@@ -136,6 +150,11 @@ class TrackPanel(QFrame):
                 TrackPanel._clear_layout(child_layout)
             w = item.widget()
             if w:
+                # Hide before deleteLater: the widget stays a child until the
+                # event loop destroys it, and a still-visible unmanaged child
+                # paints a ghost at its old geometry. Hiding removes it from
+                # view (and from layout consideration) immediately.
+                w.hide()
                 w.deleteLater()
 
     def _render_track_settings(self):
