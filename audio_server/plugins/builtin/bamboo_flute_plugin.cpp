@@ -90,6 +90,7 @@ struct BambooExt {
     // Expressive LFO (vibrato + tremolo) and onset chiff
     double lfo_phase = 0.0;
     int    chiff_idx = 0;
+    float  chiff_mult = 1.0f;      // per-note "chiff" note-attr (neutral 1.0)
 
     // Ensemble (detuned chorus) delay line + modulation phase
     float  ens_buf[ENS_SIZE] = {};
@@ -250,7 +251,15 @@ public:
               ControlHint::Continuous, 0.08f, 0.0f, 4.0f, 0.0f, {}, "", false },
         };
 
-        d.note_attrs = { standard_attack_attr() };
+        d.note_attrs = {
+            standard_attack_attr(),
+            // Per-note re-blow: multiplies the onset Chiff burst (neutral 1.0).
+            // 0 = slurred (pure finger motion, no re-attack), >1 = harder tongue.
+            NoteAttrDecl{ "chiff", "Chiff",
+                "Per-note multiplier on the onset breath-chiff burst "
+                "(0 = slur / no re-blow, 1 = as set, >1 = harder re-blow).",
+                ControlHint::Continuous, 1.0f, 0.0f, 3.0f, {} },
+        };
         d.config_params = { standard_attr_remap_param() };
         return d;
     }
@@ -293,8 +302,16 @@ public:
 
         // Struck-onset impulse into the body bank (scaled by velocity).
         v->ext.strike_env = body_strike_ * (velocity / 127.0f);
-        // Onset chiff burst: a few ms of extra breath gated by the attack.
-        v->ext.chiff_idx = static_cast<int>(chiff_ * 0.03f * vm_.sample_rate);
+        // Onset chiff burst: a fixed ~30 ms window whose *intensity* is scaled
+        // in the process loop by the live Chiff param × this note's "chiff"
+        // attribute (neutral 1.0).  The per-note attr lets a slurred note carry
+        // 0 (pure finger motion, no re-blow) and a tongued note ≥1 — every note
+        // chiffs by default (set the Chiff param), only exceptions need a value.
+        // The amplitude is read in the loop, not baked here, so it reflects the
+        // control even for a note that lands in the very first render block
+        // (note_on runs before process() reads controls).
+        v->ext.chiff_mult = std::max(0.0f, v->attrs.get_or("chiff", 1.0f));
+        v->ext.chiff_idx  = static_cast<int>(0.03f * vm_.sample_rate);
 
         float f0 = pitch_to_freq(static_cast<float>(pitch));
         v->ext.current_delay = vm_.sample_rate / (2.0f * f0);  // HALF-period
@@ -467,8 +484,11 @@ public:
                 float e = v.ext.b_prev * 3.0f * breath;
 
                 // --- Onset chiff: extra breath burst gated by attack ---
+                // Intensity = live Chiff param × the note's chiff attr, so it
+                // tracks both the control and the per-note re-blow amount.
                 if (v.ext.chiff_idx > 0) {
-                    e += xorshift_float(v.ext.rng) * kNoise * 8.0f * chiff_ * breath;
+                    e += xorshift_float(v.ext.rng) * kNoise * 8.0f
+                         * chiff_ * v.ext.chiff_mult * breath;
                     v.ext.chiff_idx--;
                 }
 

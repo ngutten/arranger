@@ -140,6 +140,40 @@ def test_subtractive_attack():
     print(f"  subtractive attack: onset energy base={eb} slow={es} (slow<base) ✓")
 
 
+def test_bamboo_flute_chiff_attr():
+    """The bamboo flute's per-note 'chiff' attribute multiplies the onset breath
+    burst (neutral 1.0): a slurred note (chiff=0) suppresses the burst, a harder
+    re-blow (chiff=2) strengthens it.  Proves the note-attr scales the onset
+    energy, with the synth's Chiff param supplying the every-note default."""
+    def render_flute(events):
+        server = make_server()
+        build_graph(server, "builtin.bamboo_flute")
+        # Chiff param > 0 so untouched notes chiff by default; the per-note attr
+        # scales around it.  Control params are set with set_param (node "params"
+        # only carries config/string params).
+        send(server, {"cmd": "set_param", "node_id": "synth",
+                      "param_id": "chiff", "value": 0.8})
+        return render(server, events)
+
+    # Onset window ≈ 30 ms @ 44100 — the chiff burst lives here.
+    win = 1300
+    def onset_energy(wav):
+        s = samples_of(wav)
+        return sum(v * v for v in s[:win])
+
+    slur    = render_flute([attr(0.0, 72, "chiff", 0.0)] + note(0.0, 1.0, 72))
+    default = render_flute(note(0.0, 1.0, 72))                     # attr absent → 1.0
+    reblow  = render_flute([attr(0.0, 72, "chiff", 2.0)] + note(0.0, 1.0, 72))
+
+    e_slur, e_def, e_reblow = map(onset_energy, (slur, default, reblow))
+    assert samples_of(default) != samples_of(slur), \
+        "chiff attr had NO effect (slur == default)"
+    assert e_slur < e_def < e_reblow, \
+        f"chiff did not scale onset energy: slur={e_slur} def={e_def} reblow={e_reblow}"
+    print(f"  bamboo flute chiff attr: onset energy slur={e_slur} "
+          f"def={e_def} reblow={e_reblow} (rising) ✓")
+
+
 def test_attr_remap_retargets_lane():
     """attr_remap config re-targets a custom-named lane onto a consumed slot.
     'swell:attack' makes a 'swell' note-attr drive the synth's attack."""
