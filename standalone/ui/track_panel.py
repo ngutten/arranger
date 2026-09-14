@@ -20,6 +20,12 @@ class TrackPanel(QFrame):
         # collapsing yet lets the user widen it — important now that it shares a
         # tabbed dock with the wider Plugins panel.
         self.setMinimumWidth(290)
+        # Dirty-check: the last-rendered signature of everything the inspector
+        # displays. refresh() is a no-op when it is unchanged, so an unrelated
+        # action (adding a note, playback, …) no longer tears down and rebuilds
+        # the whole panel — the destroy-and-rebuild churn that caused flicker.
+        self._last_sig = None
+        self._built_once = False
         self._build()
 
     def _build(self):
@@ -76,13 +82,88 @@ class TrackPanel(QFrame):
         self.scroll_area.setWidget(self.inner)
         layout.addWidget(self.scroll_area)
 
-    def refresh(self):
-        """Rebuild all sections from state.
+    @staticmethod
+    def _snap(obj):
+        """A staleness-safe fingerprint of an object's fields — a superset of
+        whatever the inspector might display from it, so any displayed change is
+        caught (a few undisplayed fields cause the odd extra rebuild, which is
+        harmless)."""
+        if obj is None:
+            return None
+        try:
+            return tuple(sorted((k, repr(v)) for k, v in vars(obj).items()))
+        except Exception:
+            return repr(obj)
+
+    def _inspector_sig(self):
+        """Signature of everything the inspector renders from.  refresh() skips
+        the rebuild while this is unchanged (see __init__)."""
+        s = self.state
+        node = getattr(self.app, 'sel_graph_node', None)
+        if node is not None:
+            # Node-param controls are edited via the canvas fast-path (no
+            # state.notify), so only the node identity/type matters here.
+            return ('node', getattr(node, 'node_id', None),
+                    getattr(node, 'node_type', None))
+
+        bt = s.find_beat_track(s.sel_beat_trk) if s.sel_beat_trk else None
+        t = s.find_track(s.sel_trk) if s.sel_trk else None
+        pl = s.find_placement(s.sel_pl) if s.sel_pl else None
+        bp = s.find_beat_placement(s.sel_beat_pl) if s.sel_beat_pl else None
+
+        # Soundfont identity drives preset-name displays across sections.
+        sf2 = s.sf2
+        if sf2 is None:
+            sf2_sig = None
+        else:
+            name = getattr(sf2, 'name', None) or (
+                sf2.get('name') if isinstance(sf2, dict) else None)
+            presets = getattr(sf2, 'presets', None) or (
+                sf2.get('presets') if isinstance(sf2, dict) else None)
+            sf2_sig = (name, len(presets) if presets else 0)
+
+        # The Placement section also shows the pattern's key/scale and computed
+        # transpose, so fold those in when a placement is selected.
+        pl_extra = None
+        if pl is not None:
+            pat = s.find_pattern(pl.pattern_id)
+            pl_extra = (getattr(pat, 'key', None), getattr(pat, 'scale', None),
+                        s.compute_transpose(pl))
+
+        # Automation section shows each track's connected-control-source count.
+        auto_conn = {}
+        if s.signal_graph is not None:
+            for n in s.signal_graph.nodes:
+                if n.node_type == 'control_source':
+                    tid = n.params.get('automation_track_id')
+                    if tid is not None:
+                        auto_conn[tid] = auto_conn.get(tid, 0) + 1
+        autos = tuple((a.id, self._snap(a), auto_conn.get(a.id, 0))
+                      for a in s.automation_tracks)
+        kit = tuple((i.id, self._snap(i)) for i in s.beat_kit)
+
+        return ('arrange', s.sel_beat_trk, self._snap(bt), s.sel_trk,
+                self._snap(t), s.sel_pl, self._snap(pl), pl_extra,
+                s.sel_beat_pl, self._snap(bp), sf2_sig, kit, autos)
+
+    def refresh(self, force=False):
+        """Rebuild all sections from state — but only when what the inspector
+        DISPLAYS has changed (a signature dirty-check).  Unrelated actions leave
+        the signature untouched and skip the rebuild entirely.
 
         When a graph node is selected in the signal-graph editor, the inspector
         switches to a node-params view; otherwise it shows the arrangement-side
         track/clip/beat sections.
         """
+        try:
+            sig = self._inspector_sig()
+        except Exception:
+            sig = object()   # unhashable-unique → always rebuild on error
+        if not force and self._built_once and sig == self._last_sig:
+            return
+        self._last_sig = sig
+        self._built_once = True
+
         # Rebuilding tears every section's widgets down (deleteLater + emptied
         # layout, so the frame momentarily collapses) and then repopulates them.
         # Without suppressing paints, Qt renders the half-emptied intermediate
