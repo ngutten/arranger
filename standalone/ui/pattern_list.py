@@ -206,15 +206,25 @@ class PatternList(QFrame):
             return
         self._last_sig = sig
         self._built_once = True
-        self._render_patterns()
-        self._render_beat_patterns()
-        self._render_automation_patterns()
-        # Key info
-        pat = self.state.find_pattern(self.state.sel_pat)
-        if pat:
-            self.key_info.setText(f'Key: {pat.key} {pat.scale}')
-        else:
-            self.key_info.setText('')
+        # Suppress paints across the rebuild so the item teardown/recreate
+        # (e.g. moving the selection highlight rebuilds every item) paints once,
+        # not mid-rebuild — same guard the inspector uses.
+        self.setUpdatesEnabled(False)
+        try:
+            self._render_patterns()
+            self._render_beat_patterns()
+            self._render_automation_patterns()
+            # Key info
+            pat = self.state.find_pattern(self.state.sel_pat)
+            if pat:
+                self.key_info.setText(f'Key: {pat.key} {pat.scale}')
+            else:
+                self.key_info.setText('')
+            lay = self.layout()
+            if lay is not None:
+                lay.activate()
+        finally:
+            self.setUpdatesEnabled(True)
 
     def _render_patterns(self):
         # Clear existing widgets except stretch
