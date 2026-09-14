@@ -20,6 +20,10 @@ class PatternList(QFrame):
         self.setFixedWidth(260)
         self._drag_data = None
         self._expanded_parents = set()  # parent pattern IDs with variations expanded
+        # Dirty-check: skip the (widget-destroying) rebuild when nothing the
+        # list DISPLAYS changed — see refresh().
+        self._last_sig = None
+        self._built_once = False
         self._build()
 
     def _build(self):
@@ -166,13 +170,42 @@ class PatternList(QFrame):
             self.state.sel_beat_pat = None
             self.state.notify('automation_pattern_dialog')
 
-    def refresh(self):
-        """Rebuild pattern lists from state."""
+    def _list_sig(self):
+        """Signature of everything the pattern list DISPLAYS.  Deliberately
+        selective (the item widgets show name/length/key/scale/color/etc., NOT
+        note contents) so adding or editing notes — which mutates Pattern.notes
+        — does not rebuild the list.  See refresh()."""
+        s = self.state
+        pats = tuple((p.id, p.name, p.length, p.key, p.scale, p.color,
+                      getattr(p, 'overlay_mode', None)) for p in s.patterns)
+        varis = tuple((v.id, v.name, v.parent_id, getattr(v, 'color', None))
+                      for v in s.variations)
+        beats = tuple((b.id, b.name, b.length, getattr(b, 'subdivision', None),
+                       b.color) for b in s.beat_patterns)
+        autos = tuple((a.id, a.name, getattr(a, 'color', None))
+                      for a in s.automation_patterns)
+        return (pats, varis, beats, autos, s.sel_pat, s.sel_variation,
+                s.sel_beat_pat, s.sel_auto_pat, frozenset(self._expanded_parents))
+
+    def refresh(self, force=False):
+        """Rebuild pattern lists from state — but only when what the list
+        DISPLAYS changed (a signature dirty-check).  The list rebuilds its item
+        widgets, so doing it on every note edit was a large slice of the
+        editor-side flicker; now an unrelated action leaves the signature
+        untouched and skips the rebuild."""
         # Auto-expand parent of selected variation
         if self.state.sel_variation:
             var = self.state.find_variation(self.state.sel_variation)
             if var:
                 self._expanded_parents.add(var.parent_id)
+        try:
+            sig = self._list_sig()
+        except Exception:
+            sig = object()
+        if not force and self._built_once and sig == self._last_sig:
+            return
+        self._last_sig = sig
+        self._built_once = True
         self._render_patterns()
         self._render_beat_patterns()
         self._render_automation_patterns()
