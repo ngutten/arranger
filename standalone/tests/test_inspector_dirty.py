@@ -129,6 +129,34 @@ def test_add_placement_rebuilds_only_placement_section(qapp):
     assert counts['_render_automation_tracks'] == 0, "automation rebuilt needlessly"
 
 
+def test_switching_placements_updates_in_place(qapp):
+    """Selecting a different melodic placement (same structure) must UPDATE the
+    existing widgets, not rebuild the section — that rebuild is the reflow that
+    visibly reorders the panel on every placement change."""
+    tp, s, t, pat, pl0 = _panel_with_selection()
+    pl_a = Placement(id=s.new_id(), track_id=t.id, pattern_id=pat.id,
+                     time=0.0, repeats=1, transpose=0)
+    pl_b = Placement(id=s.new_id(), track_id=t.id, pattern_id=pat.id,
+                     time=4.0, repeats=2, transpose=3)
+    s.placements += [pl_a, pl_b]
+    builds = {'n': 0}
+    updates = {'n': 0}
+    ob, ou = tp._build_placement_melodic, tp._update_placement_melodic
+    tp._build_placement_melodic = lambda *a, **k: (builds.update(n=builds['n']+1), ob(*a, **k))[1]
+    tp._update_placement_melodic = lambda *a, **k: (updates.update(n=updates['n']+1), ou(*a, **k))[1]
+    s.sel_pl = pl_a.id
+    tp.refresh()
+    assert builds['n'] == 1, "first melodic placement should build the section once"
+    # Switch to another melodic placement — same structure.
+    s.sel_pl = pl_b.id
+    tp.refresh()
+    assert builds['n'] == 1, "switching placements rebuilt the section (should update in place)"
+    assert updates['n'] >= 1, "switching placements did not update values"
+    # The values now reflect pl_b.
+    assert tp._pl_repeats_spin.value() == 2
+    assert tp._pl_shift_spin.value() == 3
+
+
 def test_force_rebuilds(qapp):
     tp, s, t, pat, pl = _panel_with_selection()
     tp.refresh()

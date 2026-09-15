@@ -29,6 +29,12 @@ class TrackPanel(QFrame):
         self._last_sig = None
         self._built_once = False
         self._sec_sig = {}          # per-section last-rendered signatures
+        # Placement section retained state: the currently-built structure and
+        # the placement its widgets are bound to (handlers read _cur_pl live so
+        # they survive a switch to a different placement without a rebuild).
+        self._pl_structure = None
+        self._cur_pl = None
+        self._cur_beat_pl = None
         self._build()
 
     def _build(self):
@@ -395,77 +401,133 @@ class TrackPanel(QFrame):
         layout.addWidget(self.preset_listbox)
 
     def _render_placement_settings(self):
-        self._clear_frame(self.pl_frame)
-        layout = self.pl_frame.layout()
         s = self.state
-
-        # Check for beat placement first
         bp = s.find_beat_placement(s.sel_beat_pl) if s.sel_beat_pl else None
-        if bp:
-            label = QLabel('Beat Placement')
-            label.setStyleSheet('color: #e94560;')
-            label.setFont(QFont('TkDefaultFont', 8))
-            layout.addWidget(label)
+        pl = None if bp else (s.find_placement(s.sel_pl) if s.sel_pl else None)
+        structure = 'beat' if bp else ('melodic' if pl else 'none')
 
-            self._num_row(layout, 'Repeats', bp.repeats, 1, 128,
-                          lambda v, bp=bp: self._update_beat_pl(bp, 'repeats', v))
-
-            del_btn = QPushButton('Remove')
-            del_btn.clicked.connect(lambda: self._del_beat_pl(bp.id))
-            layout.addWidget(del_btn)
+        # Retained-widget fast path: when the STRUCTURE is unchanged (e.g. one
+        # melodic placement selected, then another) update the existing widgets'
+        # values in place instead of destroying and recreating them.  This is
+        # what stops the section from collapsing+refilling — the reflow that
+        # visibly reorders the panel on every placement change.
+        if structure == self._pl_structure:
+            if structure == 'melodic':
+                self._update_placement_melodic(pl)
+            elif structure == 'beat':
+                self._update_placement_beat(bp)
             return
 
-        pl = s.find_placement(s.sel_pl) if s.sel_pl else None
-        if not pl:
+        self._pl_structure = structure
+        self._clear_frame(self.pl_frame)
+        layout = self.pl_frame.layout()
+        if structure == 'beat':
+            self._build_placement_beat(layout, bp)
+        elif structure == 'none':
             label = QLabel('Select a placement')
             label.setStyleSheet('color: #888;')
             layout.addWidget(label)
-            return
+        else:
+            self._build_placement_melodic(layout, pl)
 
-        # Target key
+    # -- Placement section: build once, then update in place -----------------
+
+    def _build_placement_melodic(self, layout, pl):
+        self._cur_pl = pl
         key_layout = QHBoxLayout()
         key_layout.addWidget(QLabel('To Key'))
-        key_cb = QComboBox()
-        key_cb.addItems(['(none)'] + NOTE_NAMES[:12])
-        if pl.target_key:
-            try:
-                key_cb.setCurrentText(pl.target_key)
-            except:
-                key_cb.setCurrentIndex(0)
-        else:
-            key_cb.setCurrentIndex(0)
-        
-        def on_key_change(idx):
-            if idx == 0:
-                pl.target_key = None
-            else:
-                pl.target_key = key_cb.currentText()
-            self.state.notify('placement_settings')
-        
-        key_cb.currentIndexChanged.connect(on_key_change)
-        key_layout.addWidget(key_cb)
+        self._pl_key_cb = QComboBox()
+        self._pl_key_cb.addItems(['(none)'] + NOTE_NAMES[:12])
+        self._pl_key_cb.currentIndexChanged.connect(self._on_pl_key_change)
+        key_layout.addWidget(self._pl_key_cb)
         layout.addLayout(key_layout)
 
-        # Manual transpose
-        self._num_row(layout, 'Shift', pl.transpose, -48, 48,
-                      lambda v, pl=pl: self._update_pl(pl, 'transpose', v))
+        shift_row = QHBoxLayout()
+        shift_row.addWidget(QLabel('Shift'))
+        self._pl_shift_spin = QSpinBox()
+        self._pl_shift_spin.setRange(-48, 48)
+        self._pl_shift_spin.valueChanged.connect(
+            lambda v: self._update_pl(self._cur_pl, 'transpose', int(v))
+            if self._cur_pl else None)
+        shift_row.addWidget(self._pl_shift_spin)
+        layout.addLayout(shift_row)
 
-        # Show computed transpose
+        self._pl_info_lbl = QLabel('')
+        self._pl_info_lbl.setStyleSheet('color: #888;')
+        self._pl_info_lbl.setFont(QFont('TkDefaultFont', 7))
+        layout.addWidget(self._pl_info_lbl)
+
+        rep_row = QHBoxLayout()
+        rep_row.addWidget(QLabel('Repeats'))
+        self._pl_repeats_spin = QSpinBox()
+        self._pl_repeats_spin.setRange(1, 128)
+        self._pl_repeats_spin.valueChanged.connect(
+            lambda v: self._update_pl(self._cur_pl, 'repeats', int(v))
+            if self._cur_pl else None)
+        rep_row.addWidget(self._pl_repeats_spin)
+        layout.addLayout(rep_row)
+
+        del_btn = QPushButton('Remove')
+        del_btn.clicked.connect(
+            lambda: self._del_pl(self._cur_pl.id) if self._cur_pl else None)
+        layout.addWidget(del_btn)
+        self._update_placement_melodic(pl)
+
+    def _update_placement_melodic(self, pl):
+        self._cur_pl = pl
+        s = self.state
+        for w in (self._pl_key_cb, self._pl_shift_spin, self._pl_repeats_spin):
+            w.blockSignals(True)
+        if pl.target_key:
+            try:
+                self._pl_key_cb.setCurrentText(pl.target_key)
+            except Exception:
+                self._pl_key_cb.setCurrentIndex(0)
+        else:
+            self._pl_key_cb.setCurrentIndex(0)
+        self._pl_shift_spin.setValue(int(pl.transpose))
+        self._pl_repeats_spin.setValue(int(pl.repeats))
+        for w in (self._pl_key_cb, self._pl_shift_spin, self._pl_repeats_spin):
+            w.blockSignals(False)
         pat = s.find_pattern(pl.pattern_id)
         ts = s.compute_transpose(pl)
         pk = pat.key if pat else 'C'
         ps = pat.scale if pat else 'major'
-        info_label = QLabel(f'Base: {pk} {ps} -> total shift: {ts} semi')
-        info_label.setStyleSheet('color: #888;')
-        info_label.setFont(QFont('TkDefaultFont', 7))
-        layout.addWidget(info_label)
+        self._pl_info_lbl.setText(f'Base: {pk} {ps} -> total shift: {ts} semi')
 
-        self._num_row(layout, 'Repeats', pl.repeats, 1, 128,
-                      lambda v, pl=pl: self._update_pl(pl, 'repeats', v))
+    def _on_pl_key_change(self, idx):
+        pl = self._cur_pl
+        if pl is None:
+            return
+        pl.target_key = None if idx == 0 else self._pl_key_cb.currentText()
+        self.state.notify('placement_settings')
 
+    def _build_placement_beat(self, layout, bp):
+        self._cur_beat_pl = bp
+        label = QLabel('Beat Placement')
+        label.setStyleSheet('color: #e94560;')
+        label.setFont(QFont('TkDefaultFont', 8))
+        layout.addWidget(label)
+        rep_row = QHBoxLayout()
+        rep_row.addWidget(QLabel('Repeats'))
+        self._pl_beat_repeats = QSpinBox()
+        self._pl_beat_repeats.setRange(1, 128)
+        self._pl_beat_repeats.valueChanged.connect(
+            lambda v: self._update_beat_pl(self._cur_beat_pl, 'repeats', int(v))
+            if self._cur_beat_pl else None)
+        rep_row.addWidget(self._pl_beat_repeats)
+        layout.addLayout(rep_row)
         del_btn = QPushButton('Remove')
-        del_btn.clicked.connect(lambda: self._del_pl(pl.id))
+        del_btn.clicked.connect(
+            lambda: self._del_beat_pl(self._cur_beat_pl.id) if self._cur_beat_pl else None)
         layout.addWidget(del_btn)
+        self._update_placement_beat(bp)
+
+    def _update_placement_beat(self, bp):
+        self._cur_beat_pl = bp
+        self._pl_beat_repeats.blockSignals(True)
+        self._pl_beat_repeats.setValue(int(bp.repeats))
+        self._pl_beat_repeats.blockSignals(False)
 
     def _render_beat_kit(self):
         self._clear_frame(self.kit_frame)
