@@ -8,6 +8,8 @@ from PySide6.QtGui import QPainter, QColor, QFont
 
 from ..state import NOTE_NAMES, SCALES, PALETTE, preset_name, BeatInstrument
 
+_MISSING = object()   # sentinel: a section has never been rendered
+
 
 class TrackPanel(QFrame):
     """Right panel with track settings, SF2 info, placement settings, and beat kit."""
@@ -26,6 +28,7 @@ class TrackPanel(QFrame):
         # the whole panel — the destroy-and-rebuild churn that caused flicker.
         self._last_sig = None
         self._built_once = False
+        self._sec_sig = {}          # per-section last-rendered signatures
         self._build()
 
     def _build(self):
@@ -95,91 +98,104 @@ class TrackPanel(QFrame):
         except Exception:
             return repr(obj)
 
-    def _inspector_sig(self):
-        """Signature of everything the inspector renders from.  refresh() skips
-        the rebuild while this is unchanged (see __init__)."""
-        s = self.state
-        node = getattr(self.app, 'sel_graph_node', None)
-        if node is not None:
-            # Node-param controls are edited via the canvas fast-path (no
-            # state.notify), so only the node identity/type matters here.
-            return ('node', getattr(node, 'node_id', None),
-                    getattr(node, 'node_type', None))
+    def _sf2_sig(self):
+        """Soundfont identity — drives preset-name displays across sections."""
+        sf2 = self.state.sf2
+        if sf2 is None:
+            return None
+        name = getattr(sf2, 'name', None) or (
+            sf2.get('name') if isinstance(sf2, dict) else None)
+        presets = getattr(sf2, 'presets', None) or (
+            sf2.get('presets') if isinstance(sf2, dict) else None)
+        return (name, len(presets) if presets else 0)
 
+    # -- Per-section signatures.  Each section rebuilds only when ITS signature
+    #    changes, so e.g. adding a placement rebuilds the Placement section
+    #    alone, not all five sections. --------------------------------------
+
+    def _sig_node(self):
+        node = getattr(self.app, 'sel_graph_node', None)
+        if node is None:
+            return None
+        # Node-param controls use the canvas fast-path (no state.notify), so
+        # only identity/type matters.
+        return (getattr(node, 'node_id', None), getattr(node, 'node_type', None))
+
+    def _sig_trk(self):
+        s = self.state
         bt = s.find_beat_track(s.sel_beat_trk) if s.sel_beat_trk else None
         t = s.find_track(s.sel_trk) if s.sel_trk else None
-        pl = s.find_placement(s.sel_pl) if s.sel_pl else None
+        return (s.sel_beat_trk, self._snap(bt), s.sel_trk, self._snap(t),
+                self._sf2_sig())
+
+    def _sig_sf2(self):
+        s = self.state
+        t = s.find_track(s.sel_trk) if s.sel_trk else None
+        return (self._sf2_sig(), getattr(t, 'bank', None), s.sel_trk)
+
+    def _sig_pl(self):
+        s = self.state
         bp = s.find_beat_placement(s.sel_beat_pl) if s.sel_beat_pl else None
-
-        # Soundfont identity drives preset-name displays across sections.
-        sf2 = s.sf2
-        if sf2 is None:
-            sf2_sig = None
-        else:
-            name = getattr(sf2, 'name', None) or (
-                sf2.get('name') if isinstance(sf2, dict) else None)
-            presets = getattr(sf2, 'presets', None) or (
-                sf2.get('presets') if isinstance(sf2, dict) else None)
-            sf2_sig = (name, len(presets) if presets else 0)
-
-        # The Placement section also shows the pattern's key/scale and computed
-        # transpose, so fold those in when a placement is selected.
+        pl = s.find_placement(s.sel_pl) if s.sel_pl else None
         pl_extra = None
         if pl is not None:
             pat = s.find_pattern(pl.pattern_id)
             pl_extra = (getattr(pat, 'key', None), getattr(pat, 'scale', None),
                         s.compute_transpose(pl))
+        return (s.sel_beat_pl, self._snap(bp), s.sel_pl, self._snap(pl), pl_extra)
 
-        # Automation section shows each track's connected-control-source count.
-        auto_conn = {}
+    def _sig_kit(self):
+        s = self.state
+        return (self._sf2_sig(), bool(s.sel_beat_trk),
+                tuple((i.id, self._snap(i)) for i in s.beat_kit))
+
+    def _sig_auto(self):
+        s = self.state
+        conn = {}
         if s.signal_graph is not None:
             for n in s.signal_graph.nodes:
                 if n.node_type == 'control_source':
                     tid = n.params.get('automation_track_id')
                     if tid is not None:
-                        auto_conn[tid] = auto_conn.get(tid, 0) + 1
-        autos = tuple((a.id, self._snap(a), auto_conn.get(a.id, 0))
-                      for a in s.automation_tracks)
-        kit = tuple((i.id, self._snap(i)) for i in s.beat_kit)
+                        conn[tid] = conn.get(tid, 0) + 1
+        return tuple((a.id, self._snap(a), conn.get(a.id, 0))
+                     for a in s.automation_tracks)
 
-        return ('arrange', s.sel_beat_trk, self._snap(bt), s.sel_trk,
-                self._snap(t), s.sel_pl, self._snap(pl), pl_extra,
-                s.sel_beat_pl, self._snap(bp), sf2_sig, kit, autos)
+    def _inspector_sig(self):
+        """Whole-inspector signature — the fast early-out: when it is unchanged,
+        nothing the inspector shows changed and refresh() does nothing at all."""
+        n = self._sig_node()
+        if n is not None:
+            return ('node', n)
+        return ('arrange', self._sig_trk(), self._sig_sf2(), self._sig_pl(),
+                self._sig_kit(), self._sig_auto())
 
     def refresh(self, force=False):
-        """Rebuild all sections from state — but only when what the inspector
-        DISPLAYS has changed (a signature dirty-check).  Unrelated actions leave
-        the signature untouched and skip the rebuild entirely.
+        """Refresh the inspector.  Two-level dirty-check: (1) if the whole-panel
+        signature is unchanged, do nothing; (2) otherwise rebuild ONLY the
+        sections whose own signature changed.  So an unrelated action skips
+        entirely, and a genuine change (e.g. adding a placement) rebuilds just
+        the one section that changed instead of tearing the whole panel down.
 
         When a graph node is selected in the signal-graph editor, the inspector
-        switches to a node-params view; otherwise it shows the arrangement-side
-        track/clip/beat sections.
+        switches to a node-params view; otherwise the arrangement-side sections.
         """
         try:
             sig = self._inspector_sig()
         except Exception:
-            sig = object()   # unhashable-unique → always rebuild on error
+            sig = object()   # unique → always rebuild on error
         if not force and self._built_once and sig == self._last_sig:
             return
         self._last_sig = sig
         self._built_once = True
 
-        # Rebuilding tears every section's widgets down (deleteLater + emptied
-        # layout, so the frame momentarily collapses) and then repopulates them.
-        # Without suppressing paints, Qt renders the half-emptied intermediate
-        # state first and the panel visibly flickers "cut-down, then expands".
-        # Disable updates across the whole rebuild so only the final layout
-        # paints, once.
+        # Paints stay suppressed across whatever rebuilds, so the section
+        # teardown/recreate paints once (see the earlier flicker fixes).
         self.setUpdatesEnabled(False)
         try:
-            self._refresh_body()
-            # Settle the layout synchronously while paints are still suppressed.
-            # Otherwise the panel paints once on the pending (pre-settle) geometry
-            # and again when the deferred LayoutRequest resolves — the sections
-            # below visibly jump down then back up (e.g. the Automation box).
-            # Each section is a QGroupBox with its OWN layout, and the deferred
-            # request is usually inside one of those, so settle them first, then
-            # the outer column.
+            self._refresh_body(force)
+            # Settle each rebuilt QGroupBox layout + the outer column
+            # synchronously, so a deferred LayoutRequest can't repaint later.
             for frame in (self._arrange_frames + [self.node_frame]):
                 fl = frame.layout()
                 if fl is not None:
@@ -190,16 +206,25 @@ class TrackPanel(QFrame):
         finally:
             self.setUpdatesEnabled(True)
 
-    def _refresh_body(self):
+    def _section(self, key, sig, render, force):
+        """Rebuild section `key` via `render` only if its signature changed."""
+        if force or self._sec_sig.get(key, _MISSING) != sig:
+            self._sec_sig[key] = sig
+            render()
+
+    def _refresh_body(self, force=False):
         node = getattr(self.app, 'sel_graph_node', None)
         if node is not None:
             for f in self._arrange_frames:
                 f.hide()
             self.node_frame.show()
-            self._render_node_params(node)
+            self._section('node', self._sig_node(),
+                          lambda: self._render_node_params(node), force)
             return
 
         self.node_frame.hide()
+        # Leaving node mode: the node section's cache no longer applies.
+        self._sec_sig.pop('node', None)
         for f in self._arrange_frames:
             f.show()
         # Beat Kit and Soundfont are mutually exclusive by track type: a beat
@@ -208,11 +233,11 @@ class TrackPanel(QFrame):
         is_beat = bool(self.state.sel_beat_trk)
         self.kit_frame.setVisible(is_beat)
         self.sf2_frame.setVisible(not is_beat)
-        self._render_track_settings()
-        self._render_sf2_info()
-        self._render_placement_settings()
-        self._render_beat_kit()
-        self._render_automation_tracks()
+        self._section('trk', self._sig_trk(), self._render_track_settings, force)
+        self._section('sf2', self._sig_sf2(), self._render_sf2_info, force)
+        self._section('pl', self._sig_pl(), self._render_placement_settings, force)
+        self._section('kit', self._sig_kit(), self._render_beat_kit, force)
+        self._section('auto', self._sig_auto(), self._render_automation_tracks, force)
 
     def _clear_frame(self, frame, keep_widget=None):
         if not frame.layout():

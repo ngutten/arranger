@@ -24,6 +24,23 @@ from standalone.state import AppState, Track, Pattern, Note, Placement  # noqa: 
 from standalone.ui.track_panel import TrackPanel  # noqa: E402
 
 
+def _count_section_renders(tp):
+    """Wrap each section renderer to count how many times it actually runs."""
+    counts = {}
+    for name in ('_render_track_settings', '_render_sf2_info',
+                 '_render_placement_settings', '_render_beat_kit',
+                 '_render_automation_tracks'):
+        counts[name] = 0
+        orig = getattr(tp, name)
+        def make(n, o):
+            def wrapped(*a, **k):
+                counts[n] += 1
+                return o(*a, **k)
+            return wrapped
+        setattr(tp, name, make(name, orig))
+    return counts
+
+
 class _StubApp:
     def __init__(self):
         self.state = AppState()
@@ -56,9 +73,9 @@ def _panel_with_selection():
     # Count real rebuilds by wrapping the body.
     tp._body_calls = 0
     orig = tp._refresh_body
-    def counting():
+    def counting(*a, **k):
         tp._body_calls += 1
-        return orig()
+        return orig(*a, **k)
     tp._refresh_body = counting
     return tp, s, t, pat, pl
 
@@ -91,6 +108,25 @@ def test_selection_change_rebuilds(qapp):
     s.sel_trk = t2.id
     tp.refresh()
     assert tp._body_calls == 2, "inspector did not rebuild on a selection change"
+
+
+def test_add_placement_rebuilds_only_placement_section(qapp):
+    """Per-section gating: selecting/adding a placement rebuilds ONLY the
+    Placement section, not track settings / soundfont / kit / automation."""
+    tp, s, t, pat, pl0 = _panel_with_selection()
+    # start with no placement selected so adding one is a real pl change
+    s.sel_pl = None
+    tp.refresh(force=True)
+    counts = _count_section_renders(tp)
+    pl = Placement(id=s.new_id(), track_id=t.id, pattern_id=pat.id,
+                   time=0.0, repeats=1)
+    s.placements.append(pl)
+    s.sel_pl = pl.id
+    tp.refresh()
+    assert counts['_render_placement_settings'] == 1, "placement section didn't rebuild"
+    assert counts['_render_track_settings'] == 0, "track section rebuilt needlessly"
+    assert counts['_render_beat_kit'] == 0, "beat kit rebuilt needlessly"
+    assert counts['_render_automation_tracks'] == 0, "automation rebuilt needlessly"
 
 
 def test_force_rebuilds(qapp):
