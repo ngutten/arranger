@@ -227,7 +227,7 @@ public:
               ControlHint::Continuous, 0.0f, 0.0f, 1.0f, 0.0f, {}, "", false },
             { "chiff", "Chiff", "Onset breath-noise burst (panpipe/recorder chiff).",
               PluginPortType::Control, PortRole::Input,
-              ControlHint::Continuous, 0.0f, 0.0f, 1.0f, 0.0f, {}, "", false },
+              ControlHint::Continuous, 0.5f, 0.0f, 1.0f, 0.0f, {}, "", false },
             { "ensemble", "Ensemble", "Detuned stereo doubling (multi-pipe width).",
               PluginPortType::Control, PortRole::Input,
               ControlHint::Continuous, 0.0f, 0.0f, 1.0f, 0.0f, {}, "", false },
@@ -385,7 +385,7 @@ public:
         float tilt       = ctrl("register_tilt", 1.0f);
         float vel_sens   = std::clamp(ctrl("vel_sens", 0.6f), 0.0f, 1.0f);
         body_strike_     = std::clamp(ctrl("body_strike", 0.0f), 0.0f, 1.0f);
-        chiff_           = std::clamp(ctrl("chiff", 0.0f), 0.0f, 1.0f);
+        chiff_           = std::clamp(ctrl("chiff", 0.5f), 0.0f, 1.0f);
         int   disp_modes = std::clamp(static_cast<int>(std::lround(ctrl("dispersion_modes", 2.0f))),
                                       1, MAX_DISP);
 
