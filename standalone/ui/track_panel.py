@@ -35,6 +35,10 @@ class TrackPanel(QFrame):
         self._pl_structure = None
         self._cur_pl = None
         self._cur_beat_pl = None
+        # Track Settings retained state (same pattern as the Placement section).
+        self._trk_structure = None
+        self._cur_trk = None
+        self._cur_bt = None
         self._build()
 
     def _build(self):
@@ -135,9 +139,13 @@ class TrackPanel(QFrame):
                 self._sf2_sig())
 
     def _sig_sf2(self):
+        # The Soundfont section depends on the track only through its BANK (the
+        # bank combo + filtered preset list); it is not otherwise per-track, so
+        # keying on sel_trk would rebuild the heavy preset list on every track
+        # switch even when the bank is identical.  Key on the bank instead.
         s = self.state
         t = s.find_track(s.sel_trk) if s.sel_trk else None
-        return (self._sf2_sig(), getattr(t, 'bank', None), s.sel_trk)
+        return (self._sf2_sig(), getattr(t, 'bank', None))
 
     def _sig_pl(self):
         s = self.state
@@ -270,76 +278,127 @@ class TrackPanel(QFrame):
                 w.deleteLater()
 
     def _render_track_settings(self):
-        self._clear_frame(self.trk_frame)
-        layout = self.trk_frame.layout()
         s = self.state
-
-        # Check for beat track selection first
         bt = s.find_beat_track(s.sel_beat_trk) if s.sel_beat_trk else None
-        if bt:
-            self._row(layout, 'Name', bt.name,
-                      lambda v, bt=bt: self._update_beat_track(bt, 'name', v))
-            label = QLabel('Beat Track')
-            label.setStyleSheet('color: #e94560;')
-            label.setFont(QFont('TkDefaultFont', 9))
-            layout.addWidget(label)
-            
-            del_btn = QPushButton('Delete Track')
-            del_btn.clicked.connect(lambda: self.app.delete_beat_track(bt.id))
-            layout.addWidget(del_btn)
+        t = None if bt else (s.find_track(s.sel_trk) if s.sel_trk else None)
+        structure = 'beat' if bt else ('instrument' if t else 'none')
+
+        # Retained-widget fast path (see the Placement section): while the
+        # structure is unchanged, switching tracks updates the existing widgets
+        # in place instead of destroying/recreating them — no section reflow.
+        if structure == self._trk_structure:
+            if structure == 'instrument':
+                self._update_track_instrument(t)
+            elif structure == 'beat':
+                self._update_track_beat(bt)
             return
 
-        t = s.find_track(s.sel_trk) if s.sel_trk else None
-        if not t:
+        self._trk_structure = structure
+        self._clear_frame(self.trk_frame)
+        layout = self.trk_frame.layout()
+        if structure == 'beat':
+            self._build_track_beat(layout, bt)
+        elif structure == 'none':
             label = QLabel('Select a track')
             label.setStyleSheet('color: #888;')
             layout.addWidget(label)
-            return
+        else:
+            self._build_track_instrument(layout, t)
 
-        self._row(layout, 'Name', t.name,
-                  lambda v, t=t: self._update_track(t, 'name', v))
+    # -- Track Settings: build once, then update in place --------------------
 
-        # Channel
+    def _build_track_instrument(self, layout, t):
+        self._cur_trk = t
+        name_row = QHBoxLayout()
+        lbl = QLabel('Name'); lbl.setFont(QFont('TkDefaultFont', 7))
+        lbl.setMinimumWidth(40); name_row.addWidget(lbl)
+        self._trk_name = QLineEdit()
+        self._trk_name.setFont(QFont('TkDefaultFont', 7))
+        self._trk_name.editingFinished.connect(
+            lambda: self._update_track(self._cur_trk, 'name', self._trk_name.text())
+            if self._cur_trk else None)
+        name_row.addWidget(self._trk_name)
+        layout.addLayout(name_row)
+
         ch_layout = QHBoxLayout()
         ch_layout.addWidget(QLabel('Channel'))
-        ch_cb = QComboBox()
-        ch_cb.addItems([f'Ch {i+1}' + (' (Drums)' if i == 9 else '')
-                        for i in range(16)])
-        ch_cb.setCurrentIndex(t.channel)
-        ch_cb.currentIndexChanged.connect(
-            lambda idx, t=t: self._update_track(t, 'channel', idx))
-        ch_layout.addWidget(ch_cb)
+        self._trk_ch = QComboBox()
+        self._trk_ch.addItems([f'Ch {i+1}' + (' (Drums)' if i == 9 else '')
+                               for i in range(16)])
+        self._trk_ch.currentIndexChanged.connect(
+            lambda idx: self._update_track(self._cur_trk, 'channel', idx)
+            if self._cur_trk else None)
+        ch_layout.addWidget(self._trk_ch)
         layout.addLayout(ch_layout)
 
-        # Preset name display
+        self._trk_preset = QLabel('')
+        self._trk_preset.setStyleSheet('color: #e94560;')
+        self._trk_preset.setFont(QFont('TkDefaultFont', 8))
+        layout.addWidget(self._trk_preset)
+
+        vol_layout = QHBoxLayout()
+        vol_layout.addWidget(QLabel('Volume'))
+        self._trk_vol = QSlider(Qt.Horizontal)
+        self._trk_vol.setRange(0, 127)
+        self._trk_vol.valueChanged.connect(
+            lambda v: self._update_track(self._cur_trk, 'volume', v)
+            if self._cur_trk else None)
+        vol_layout.addWidget(self._trk_vol)
+        self._trk_vol_lbl = QLabel('')
+        self._trk_vol.valueChanged.connect(
+            lambda v: self._trk_vol_lbl.setText(str(v)))
+        vol_layout.addWidget(self._trk_vol_lbl)
+        layout.addLayout(vol_layout)
+
+        del_btn = QPushButton('Delete Track')
+        del_btn.clicked.connect(
+            lambda: self.app.delete_track(self._cur_trk.id) if self._cur_trk else None)
+        layout.addWidget(del_btn)
+        self._update_track_instrument(t)
+
+    def _update_track_instrument(self, t):
+        self._cur_trk = t
+        s = self.state
+        self._trk_name.setText(t.name)
         presets = None
         if s.sf2 and hasattr(s.sf2, 'presets'):
             presets = s.sf2.presets
         elif s.sf2 and isinstance(s.sf2, dict):
             presets = s.sf2.get('presets')
-        pn = preset_name(t.bank, t.program, presets)
-        preset_label = QLabel(f'Preset: {pn}')
-        preset_label.setStyleSheet('color: #e94560;')
-        preset_label.setFont(QFont('TkDefaultFont', 8))
-        layout.addWidget(preset_label)
+        self._trk_preset.setText(f'Preset: {preset_name(t.bank, t.program, presets)}')
+        for w in (self._trk_ch, self._trk_vol):
+            w.blockSignals(True)
+        self._trk_ch.setCurrentIndex(t.channel)
+        self._trk_vol.setValue(int(t.volume))
+        for w in (self._trk_ch, self._trk_vol):
+            w.blockSignals(False)
+        self._trk_vol_lbl.setText(str(int(t.volume)))
 
-        # Volume
-        vol_layout = QHBoxLayout()
-        vol_layout.addWidget(QLabel('Volume'))
-        vol_slider = QSlider(Qt.Horizontal)
-        vol_slider.setRange(0, 127)
-        vol_slider.setValue(t.volume)
-        vol_slider.valueChanged.connect(
-            lambda v, t=t: self._update_track(t, 'volume', v))
-        vol_layout.addWidget(vol_slider)
-        vol_label = QLabel(str(t.volume))
-        vol_slider.valueChanged.connect(lambda v: vol_label.setText(str(v)))
-        vol_layout.addWidget(vol_label)
-        layout.addLayout(vol_layout)
-
+    def _build_track_beat(self, layout, bt):
+        self._cur_bt = bt
+        name_row = QHBoxLayout()
+        lbl = QLabel('Name'); lbl.setFont(QFont('TkDefaultFont', 7))
+        lbl.setMinimumWidth(40); name_row.addWidget(lbl)
+        self._bt_name = QLineEdit()
+        self._bt_name.setFont(QFont('TkDefaultFont', 7))
+        self._bt_name.editingFinished.connect(
+            lambda: self._update_beat_track(self._cur_bt, 'name', self._bt_name.text())
+            if self._cur_bt else None)
+        name_row.addWidget(self._bt_name)
+        layout.addLayout(name_row)
+        label = QLabel('Beat Track')
+        label.setStyleSheet('color: #e94560;')
+        label.setFont(QFont('TkDefaultFont', 9))
+        layout.addWidget(label)
         del_btn = QPushButton('Delete Track')
-        del_btn.clicked.connect(lambda: self.app.delete_track(t.id))
+        del_btn.clicked.connect(
+            lambda: self.app.delete_beat_track(self._cur_bt.id) if self._cur_bt else None)
         layout.addWidget(del_btn)
+        self._update_track_beat(bt)
+
+    def _update_track_beat(self, bt):
+        self._cur_bt = bt
+        self._bt_name.setText(bt.name)
 
     def _render_sf2_info(self):
         self._clear_frame(self.sf2_frame)

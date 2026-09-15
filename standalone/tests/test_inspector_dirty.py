@@ -157,6 +157,26 @@ def test_switching_placements_updates_in_place(qapp):
     assert tp._pl_shift_spin.value() == 3
 
 
+def test_switching_tracks_updates_in_place(qapp):
+    """Selecting a different instrument track (same structure) must UPDATE the
+    Track Settings widgets, not rebuild the section — that rebuild is the reflow
+    behind the track-selection flicker."""
+    tp, s, t, pat, pl0 = _panel_with_selection()
+    t2 = Track(id=s.new_id(), name='Drum2', channel=1, volume=40)
+    s.tracks.append(t2)
+    builds = {'n': 0}
+    ob = tp._build_track_instrument
+    tp._build_track_instrument = lambda *a, **k: (builds.update(n=builds['n']+1), ob(*a, **k))[1]
+    s.sel_trk = t.id
+    tp.refresh()
+    assert builds['n'] == 1, "first instrument track should build the section once"
+    s.sel_trk = t2.id
+    tp.refresh()
+    assert builds['n'] == 1, "switching tracks rebuilt the section (should update in place)"
+    assert tp._trk_name.text() == 'Drum2'
+    assert tp._trk_vol.value() == 40
+
+
 def test_force_rebuilds(qapp):
     tp, s, t, pat, pl = _panel_with_selection()
     tp.refresh()
