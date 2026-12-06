@@ -479,6 +479,11 @@ add_dependencies(audio_server_lib
     arranger_plugin_control_function
 )
 
+# Optional machine-local plugins (not part of the public tree). If
+# audio_server/local_plugins.cmake exists it can call plugin_library(...) and
+# add_dependencies(audio_server_lib arranger_plugin_<name>) like the above.
+include(${CMAKE_CURRENT_SOURCE_DIR}/local_plugins.cmake OPTIONAL)
+
 if(ENABLE_SF2)
     plugin_library(fluidsynth
         SOURCES plugins/builtin/fluidsynth_plugin.cpp
