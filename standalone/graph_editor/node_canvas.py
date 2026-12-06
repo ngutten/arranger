@@ -1755,23 +1755,13 @@ def _make_plugin_settings_widget(node: GraphNode, desc: dict, parent, on_change:
                 state = _resolve_state(parent, state)
 
                 if state and hasattr(state, 'automation_tracks'):
-                    combo = QComboBox()
+                    # Re-reads the track list whenever it opens, so it works
+                    # whether the node or the automation track came first.
+                    from .param_widgets import AutomationTrackCombo
+                    combo = AutomationTrackCombo.create(
+                        state, int(stored) if stored else 0)
                     combo.setStyleSheet(STYLE_ACTIVE)
                     combo.setMaximumWidth(200)
-                    
-                    # Add "(No automation track)" option
-                    combo.addItem("(No automation track)", 0)
-                    
-                    # Add all automation tracks by name
-                    for track in state.automation_tracks:
-                        combo.addItem(track.name, track.id)
-                    
-                    # Select current track
-                    current_id = int(stored) if stored else 0
-                    for i in range(combo.count()):
-                        if combo.itemData(i) == current_id:
-                            combo.setCurrentIndex(i)
-                            break
                     
                     # Connect to parameter change
                     combo.currentIndexChanged.connect(

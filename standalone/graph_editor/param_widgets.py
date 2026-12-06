@@ -344,6 +344,47 @@ def create_float_widget(value: float,
     return SmartFloatWidget(value, min_val, max_val, label, parent)
 
 
+class AutomationTrackCombo:
+    """Factory for a QComboBox listing automation tracks that re-reads
+    ``state.automation_tracks`` every time it opens.
+
+    The list used to be a snapshot from when the node's settings were built,
+    so adding a Control Source node BEFORE creating its automation track left
+    a dropdown that could never select it (wiring was order-dependent).
+    Item data is the track id; 0 = no track.
+    """
+
+    @staticmethod
+    def create(state, current_id: int, parent=None):
+        from PySide6.QtWidgets import QComboBox
+
+        class _Combo(QComboBox):
+            def repopulate(self):
+                cur = self.currentData()
+                cur = current_id if cur is None else cur
+                self.blockSignals(True)
+                self.clear()
+                self.addItem("(No automation track)", 0)
+                for track in getattr(state, 'automation_tracks', []):
+                    self.addItem(track.name, track.id)
+                idx = self.findData(cur)
+                if idx < 0 and cur:
+                    # Track was deleted: show it as missing rather than
+                    # silently pretending the node is unassigned.
+                    self.addItem(f"(missing track {cur})", cur)
+                    idx = self.count() - 1
+                self.setCurrentIndex(max(0, idx))
+                self.blockSignals(False)
+
+            def showPopup(self):
+                self.repopulate()
+                super().showPopup()
+
+        combo = _Combo(parent)
+        combo.repopulate()
+        return combo
+
+
 class AutomationTrackSelectorWidget(QWidget):
     """Widget for selecting an automation track from available tracks.
     
