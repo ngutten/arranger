@@ -271,7 +271,19 @@ private:
     std::mutex               cmd_mutex_;
 
     float bpm_ = 120.0f;  // set from graph JSON or set_bpm(); read by callback + render
-    TempoMap tempo_map_;  // piecewise-constant tempo automation; empty = use bpm_
+    // Piecewise-constant tempo automation; empty = use bpm_.
+    // Published like the graph: the main thread builds a new map, swaps the
+    // atomic pointer, waits for the audio thread to finish a block
+    // (graph_epoch_), then frees the old one. Readers load the pointer ONCE
+    // per block via tempo(). Never mutate a published map in place.
+    std::atomic<const TempoMap*> tempo_map_ { nullptr };
+    std::unique_ptr<const TempoMap> owned_tempo_;
+    std::mutex tempo_write_mutex_;
+    const TempoMap& tempo() const {
+        static const TempoMap kEmpty;
+        const TempoMap* p = tempo_map_.load(std::memory_order_acquire);
+        return p ? *p : kEmpty;
+    }
 
     // Transport edge detection — audio thread only, no atomics needed.
     bool  prev_playing_  = false;

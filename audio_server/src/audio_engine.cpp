@@ -361,12 +361,45 @@ void AudioEngine::set_tempo_map(TempoMap map) {
     // Sort by beat just in case
     std::sort(map.points.begin(), map.points.end(),
         [](const TempoPoint& a, const TempoPoint& b) { return a.beat < b.beat; });
-    tempo_map_ = std::move(map);
+
+    std::lock_guard<std::mutex> lk(tempo_write_mutex_);
+
+    // Unchanged (the common case: mark_dirty re-sends the map on every edit)
+    // -> nothing to publish, no wait.
+    const TempoMap& cur = tempo();
+    if (cur.points.size() == map.points.size() &&
+        std::equal(cur.points.begin(), cur.points.end(), map.points.begin(),
+                   [](const TempoPoint& a, const TempoPoint& b) {
+                       return a.beat == b.beat && a.bpm == b.bpm; }))
+        return;
+
+    // The audio thread may be inside bpm_at()/advance() on the current map,
+    // so publish a NEW object and retire the old one only after the callback
+    // has completed a block (same scheme as set_graph). Previously this
+    // move-assigned the vector in place: a use-after-free on any tempo edit
+    // during playback.
+    auto next = std::make_unique<const TempoMap>(std::move(map));
+    uint64_t epoch_before = graph_epoch_.load(std::memory_order_acquire);
+    tempo_map_.store(next.get(), std::memory_order_release);
+    std::unique_ptr<const TempoMap> retiring = std::move(owned_tempo_);
+    owned_tempo_ = std::move(next);
+    if (stream_ && retiring) {
+        for (int i = 0; i < 5000; ++i) {   // <= ~500 ms, normally one block
+            if (graph_epoch_.load(std::memory_order_acquire) > epoch_before)
+                break;
+#ifndef AS_PLATFORM_WINDOWS
+            usleep(100);
+#else
+            Sleep(1);
+#endif
+        }
+    }
+    // retiring freed here
 }
 
 float AudioEngine::current_bpm() const {
     double beat = current_beat_.load(std::memory_order_relaxed);
-    return tempo_map_.bpm_at(beat, bpm_);
+    return tempo().bpm_at(beat, bpm_);
 }
 
 MeterSnapshot AudioEngine::master_meter() const {
@@ -693,7 +726,7 @@ void AudioEngine::process_block(float* L, float* R, int frames) {
         // Still process graph (for preview notes) but without advancing beat
         if (graph) {
             double beat = current_beat_.load(std::memory_order_relaxed);
-            float cur_bpm = tempo_map_.bpm_at(beat, bpm_);
+            float cur_bpm = tempo().bpm_at(beat, bpm_);
             double bps  = cur_bpm / 60.0 / cfg_.sample_rate;
             ProcessContext ctx { frames, cfg_.sample_rate, cur_bpm,
                                  beat, bps };
@@ -717,9 +750,10 @@ void AudioEngine::process_block(float* L, float* R, int frames) {
 
     // BPM: use tempo map if available, otherwise fixed bpm_
     double beat_pos = current_beat_.load(std::memory_order_relaxed);
-    float bpm = tempo_map_.bpm_at(beat_pos, bpm_);
+    const TempoMap& tmap = tempo();   // load once: consistent for this block
+    float bpm = tmap.bpm_at(beat_pos, bpm_);
     double bps      = bpm / 60.0 / cfg_.sample_rate;  // beats per sample
-    double end_beat = tempo_map_.advance(beat_pos, frames, cfg_.sample_rate, bpm_);
+    double end_beat = tmap.advance(beat_pos, frames, cfg_.sample_rate, bpm_);
 
     // Dispatch events to graph nodes
     dispatcher_.dispatch(beat_pos, end_beat, graph);
@@ -783,9 +817,12 @@ std::vector<float> AudioEngine::render_offline(float tail_seconds, double durati
                                             : dispatcher_.arrangement_length();
     if (length <= 0.0) return {};
 
-    double total_seconds = tempo_map_.empty()
+    // Main thread is the only tempo writer and this runs on it, so the map
+    // can't be retired underneath us here.
+    const TempoMap& tmap = tempo();
+    double total_seconds = tmap.empty()
         ? (length * 60.0 / bpm + tail_seconds)
-        : (tempo_map_.beat_to_seconds(length, bpm) + tail_seconds);
+        : (tmap.beat_to_seconds(length, bpm) + tail_seconds);
     int    total_frames  = static_cast<int>(total_seconds * cfg_.sample_rate);
     int    block         = cfg_.block_size;
 
@@ -831,9 +868,9 @@ std::vector<float> AudioEngine::render_offline(float tail_seconds, double durati
 
     while (frames_done < total_frames) {
         int n = std::min(block, total_frames - frames_done);
-        float block_bpm = tempo_map_.bpm_at(beat_pos, bpm);
+        float block_bpm = tmap.bpm_at(beat_pos, bpm);
         double bps      = block_bpm / 60.0 / cfg_.sample_rate;
-        double end_beat = tempo_map_.advance(beat_pos, n, cfg_.sample_rate, bpm);
+        double end_beat = tmap.advance(beat_pos, n, cfg_.sample_rate, bpm);
 
         dispatcher_.dispatch(beat_pos, end_beat, graph);
 
