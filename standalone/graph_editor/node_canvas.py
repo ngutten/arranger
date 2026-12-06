@@ -988,15 +988,21 @@ class NodeGraphCanvas(QWidget):
 
         # Node drag
         if self._drag_node is not None:
+            # One delta for the whole selection, computed BEFORE moving anything
+            # (the dragged node is itself selected; recomputing per node gave
+            # dx=0 to every node iterated after it).
+            dx = scene_pos.x() - self._drag_offset.x() - self._drag_node.x
+            dy = scene_pos.y() - self._drag_offset.y() - self._drag_node.y
+            moved = set()
             for nid in self.selected_nodes:
                 n = self.model.get_node(nid)
                 if n:
-                    dx = scene_pos.x() - self._drag_offset.x() - self._drag_node.x
-                    dy = scene_pos.y() - self._drag_offset.y() - self._drag_node.y
                     n.x += dx
                     n.y += dy
-            self._drag_node.x = scene_pos.x() - self._drag_offset.x()
-            self._drag_node.y = scene_pos.y() - self._drag_offset.y()
+                    moved.add(nid)
+            if self._drag_node.node_id not in moved:
+                self._drag_node.x += dx
+                self._drag_node.y += dy
             self.update()
             return
 
