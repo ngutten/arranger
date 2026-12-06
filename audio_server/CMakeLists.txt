@@ -4,6 +4,13 @@ project(AudioServer VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Default to an optimised build: an unset build type means no -O flags at all,
+# which is far too slow for the DSP plugins. Override with
+# -DCMAKE_BUILD_TYPE=Debug (or RelWithDebInfo) when you need debug info.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 # ---------------------------------------------------------------------------
 # Build options
 # ---------------------------------------------------------------------------
@@ -258,6 +265,11 @@ if(ENABLE_TESTS)
 
     add_executable(test_graph test/test_graph.cpp)
     target_link_libraries(test_graph PRIVATE audio_server_lib)
+
+    # The tests check results with assert(); keep them live in Release
+    # (NDEBUG would otherwise compile every check away).
+    target_compile_options(test_render PRIVATE -UNDEBUG)
+    target_compile_options(test_graph  PRIVATE -UNDEBUG)
 endif()
 
 # ---------------------------------------------------------------------------
