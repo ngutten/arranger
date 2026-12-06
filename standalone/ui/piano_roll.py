@@ -2304,7 +2304,7 @@ class PianoGridWidget(QWidget):
             if not t:
                 continue
             
-            transpose = s.compute_transpose(pl)
+            pmap = s.placement_pitch_map(pl)
             pattern_offset = find_smart_offset(pat.id, other_pat.id)
             
             # 'always' draws at fixed alpha; 'playing' uses the fade system
@@ -2312,18 +2312,18 @@ class PianoGridWidget(QWidget):
             
             for n in other_pat.notes:
                 bg_notes.append({
-                    'pitch': n.pitch + transpose,
+                    'pitch': pmap(n.pitch),
                     'start': n.start + pattern_offset,
                     'duration': n.duration,
                     'velocity': n.velocity,
-                    'key': (n.pitch + transpose, other_pat.id),
+                    'key': (pmap(n.pitch), other_pat.id),
                     'is_always': is_always,
                 })
             
             # For 'playing' mode, mark these notes as active so they fade in
             if not is_always:
                 for n in other_pat.notes:
-                    key = (n.pitch + transpose, other_pat.id)
+                    key = (pmap(n.pitch), other_pat.id)
                     self._bg_note_fade[key] = 1.0
         
         # Decay fading notes

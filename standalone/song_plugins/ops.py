@@ -133,7 +133,7 @@ class CreatePlacement:
     repeats: int = 1
     transpose: int = 0
     target_key: str = 'C'
-    target_scale: str = 'major'
+    target_scale: Optional[str] = None
     is_variation: bool = False
 
 

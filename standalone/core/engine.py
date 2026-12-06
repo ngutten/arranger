@@ -472,12 +472,12 @@ def build_schedule(state) -> list[SchedEvent]:
         if notes is None:
             continue
         ch = t.channel & 0x0F
-        transpose = state.compute_transpose(pl)
+        pmap = state.placement_pitch_map(pl)
         reps = pl.repeats or 1
         for rep in range(reps):
             offset = pl.time + rep * pat_length
             for n in notes:
-                p = max(0, min(127, n.pitch + transpose))
+                p = pmap(n.pitch)
                 v = max(1, min(127, n.velocity))
                 on_beat = offset + n.start
                 off_beat = on_beat + n.duration

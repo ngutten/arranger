@@ -373,8 +373,15 @@ class Placement:
     transpose: int = 0
     repeats: int = 1
     target_key: str = 'C'
-    target_scale: str = 'major'
+    # Mode remap target (scale degree i of the pattern's scale -> degree i of
+    # this scale). None = keep the pattern's own scale. See ops/scale_map.py.
+    target_scale: Optional[str] = None
     is_variation: bool = False  # if True, pattern_id refers to a Variation
+    # Signed shift in steps of the pattern's scale (+2 = diatonic third up).
+    degree_shift: int = 0
+    # Direction of the key change pattern.key -> target_key:
+    # 'up' (legacy: 0..+11), 'down' (-11..0) or 'nearest' (-5..+6).
+    key_dir: str = 'up'
 
     def to_dict(self):
         d = {
@@ -385,6 +392,10 @@ class Placement:
         }
         if self.is_variation:
             d['isVariation'] = True
+        if self.degree_shift:
+            d['degreeShift'] = self.degree_shift
+        if self.key_dir != 'up':
+            d['keyDir'] = self.key_dir
         return d
 
     @staticmethod
@@ -393,8 +404,10 @@ class Placement:
             id=d['id'], track_id=d['trackId'], pattern_id=d['patternId'],
             time=d.get('time', 0), transpose=d.get('transpose', 0),
             repeats=d.get('repeats', 1), target_key=d.get('targetKey', 'C'),
-            target_scale=d.get('targetScale', 'major'),
+            target_scale=d.get('targetScale'),
             is_variation=d.get('isVariation', False),
+            degree_shift=int(d.get('degreeShift', 0)),
+            key_dir=d.get('keyDir', 'up'),
         )
 
 
@@ -977,7 +990,26 @@ class AppState:
             pat = self.find_pattern(pl.pattern_id)
         pk = pat.key if pat else 'C'
         tk = pl.target_key or pk
-        return (pl.transpose or 0) + key_shift(pk, tk)
+        from .ops.scale_map import key_shift_dir
+        return (pl.transpose or 0) + key_shift_dir(pk, tk, pl.key_dir or 'up')
+
+    def placement_pattern(self, pl: Placement) -> Optional[Pattern]:
+        """The Pattern a placement draws from (the parent, for a variation)."""
+        if pl.is_variation:
+            var = self.find_variation(pl.pattern_id)
+            return self.find_pattern(var.parent_id) if var else None
+        return self.find_pattern(pl.pattern_id)
+
+    def placement_pitch_map(self, pl: Placement):
+        """pitch -> sounding pitch for a placement: scale-degree shift, mode
+        remap, then the chromatic key change / transpose; clamped 0..127.
+        Use this instead of ``pitch + compute_transpose(pl)``."""
+        from .ops.scale_map import pitch_mapper
+        pat = self.placement_pattern(pl)
+        return pitch_mapper(pat.key if pat else 'C',
+                            pat.scale if pat else 'major',
+                            pl.degree_shift or 0, pl.target_scale,
+                            self.compute_transpose(pl))
 
     def build_arrangement(self) -> dict:
         """Build arrangement dict for MIDI export / audio rendering."""
@@ -995,13 +1027,19 @@ class AppState:
                 notes, pat_length, pat_key, pat_scale = resolve_placement_notes(self, p)
                 if notes is None:
                     continue
+                pmap = self.placement_pitch_map(p)
+                nds = []
+                for n in notes:
+                    nd = n.to_dict()
+                    nd['pitch'] = pmap(n.pitch)
+                    nds.append(nd)
                 trk['placements'].append({
                     'pattern': {
-                        'notes': [n.to_dict() for n in notes],
+                        'notes': nds,
                         'length': pat_length,
                     },
                     'time': p.time,
-                    'transpose': self.compute_transpose(p),
+                    'transpose': 0,   # already applied per note (pmap)
                     'repeats': p.repeats or 1,
                 })
             melodic_tracks.append(trk)
@@ -1052,7 +1090,7 @@ class AppState:
     # Serialization
     def to_json(self) -> str:
         data = {
-            'v': 3,
+            'v': 4,
             'bpm': self.bpm, 'snap': self.snap,
             'tsNum': self.ts_num, 'tsDen': self.ts_den,
             'masterGain': self.master_gain,
@@ -1096,6 +1134,11 @@ class AppState:
         self.automation_tracks = [AutomationTrack.from_dict(t) for t in d.get('automationTracks', [])]
         self.automation_placements = [AutomationPlacement.from_dict(p) for p in d.get('automationPlacements', [])]
         self.variations = [Variation.from_dict(v) for v in d.get('variations', [])]
+        if d.get('v', 1) < 4:
+            # v<4 wrote targetScale (default 'major') but never used it. It now
+            # means "remap to this mode", so drop it to keep old songs as-is.
+            for pl in self.placements:
+                pl.target_scale = None
         self._next_id = d.get('nextId', 1)
         self.sel_pat = None
         self.sel_variation = None

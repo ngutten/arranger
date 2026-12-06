@@ -1396,6 +1396,10 @@ class ArrangementCanvas(QWidget):
                 label += f' ({ts:+d})'
             if pl.target_key and pl.target_key != (pat.key or 'C'):
                 label += f' -> {pl.target_key}'
+            if getattr(pl, 'degree_shift', 0):
+                label += f' {pl.degree_shift:+d}deg'
+            if pl.target_scale and pl.target_scale != (pat.scale or 'major'):
+                label += f' {pl.target_scale}'
             painter.setPen(QColor('#fff'))
             painter.setFont(QFont('TkDefaultFont', 8))
             painter.drawText(int(x + 4), y + 20, label)

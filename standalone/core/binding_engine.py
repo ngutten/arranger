@@ -274,7 +274,7 @@ def _build_server_schedule(state) -> list[dict]:
         if not audible:
             continue
 
-        transpose = state.compute_transpose(pl)
+        pmap = state.placement_pitch_map(pl)
         # Pattern expression sidecar: lanes carried on the pattern, resolved
         # here so they repeat/vary WITH the placement.  Control targets the
         # INSTRUMENT node(s) downstream of the track_source (set_param doesn't
@@ -286,7 +286,7 @@ def _build_server_schedule(state) -> list[dict]:
         for rep in range(reps):
             offset = pl.time + rep * pat_length
             for n in notes:
-                p = max(0, min(127, n.pitch + transpose))
+                p = pmap(n.pitch)
                 v = max(1, min(127, n.velocity))
                 on_beat  = offset + n.start
                 off_beat = on_beat + n.duration

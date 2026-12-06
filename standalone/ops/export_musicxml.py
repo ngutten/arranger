@@ -2,6 +2,7 @@
 
 import xml.etree.ElementTree as ET
 from xml.dom.minidom import parseString
+from .variations import resolve_placement_notes
 
 # MusicXML DOCTYPE header prepended to the serialised output.
 _DOCTYPE = (
@@ -65,16 +66,18 @@ def create_musicxml(state):
         for pl in state.placements:
             if pl.track_id != t.id:
                 continue
-            pat = state.find_pattern(pl.pattern_id)
-            if not pat:
+            # resolve_placement_notes handles variation placements (whose
+            # pattern_id is a Variation id — previously skipped entirely).
+            notes, pat_length, _k, _s = resolve_placement_notes(state, pl)
+            if notes is None:
                 continue
-            tr = state.compute_transpose(pl)
+            pmap = state.placement_pitch_map(pl)
             reps = pl.repeats or 1
             for rep in range(reps):
-                off = pl.time + rep * pat.length
-                for n in pat.notes:
+                off = pl.time + rep * pat_length
+                for n in notes:
                     flat_notes.append({
-                        'pitch':    max(0, min(127, n.pitch + tr)),
+                        'pitch':    pmap(n.pitch),
                         'start':    off + n.start,
                         'duration': n.duration,
                         'velocity': n.velocity,

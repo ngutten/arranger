@@ -286,7 +286,7 @@ class SongView:
             notes, pat_length, _k, _s = resolve_placement_notes(self._state, pl)
             if notes is None:
                 continue
-            transpose = self._state.compute_transpose(pl)
+            pmap = self._state.placement_pitch_map(pl)
             reps = max(1, pl.repeats or 1)
             source_kind = "variation" if pl.is_variation else "pattern"
             source_id = pl.pattern_id
@@ -306,7 +306,7 @@ class SongView:
                         continue
                     yield ResolvedNote(
                         note_id=n.note_id,
-                        pitch=n.pitch + transpose,
+                        pitch=pmap(n.pitch),
                         start_beat=absolute_start,
                         duration_beats=n.duration,
                         velocity=n.velocity,

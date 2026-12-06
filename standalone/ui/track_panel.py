@@ -153,7 +153,7 @@ class TrackPanel(QFrame):
         pl = s.find_placement(s.sel_pl) if s.sel_pl else None
         pl_extra = None
         if pl is not None:
-            pat = s.find_pattern(pl.pattern_id)
+            pat = s.placement_pattern(pl)
             pl_extra = (getattr(pat, 'key', None), getattr(pat, 'scale', None),
                         s.compute_transpose(pl))
         return (s.sel_beat_pl, self._snap(bp), s.sel_pl, self._snap(pl), pl_extra)
@@ -499,7 +499,50 @@ class TrackPanel(QFrame):
         self._pl_key_cb.addItems(['(none)'] + NOTE_NAMES[:12])
         self._pl_key_cb.currentIndexChanged.connect(self._on_pl_key_change)
         key_layout.addWidget(self._pl_key_cb)
+        # Which way the key change goes (C -> B: up 11, down 1, nearest = down 1)
+        self._pl_keydir_cb = QComboBox()
+        for label, val in (('up', 'up'), ('down', 'down'), ('nearest', 'nearest')):
+            self._pl_keydir_cb.addItem(label, val)
+        self._pl_keydir_cb.setToolTip(
+            'Direction of the key change: up (0..+11), down (-11..0), '
+            'or nearest (-5..+6 semitones)')
+        self._pl_keydir_cb.currentIndexChanged.connect(
+            lambda i: self._update_pl(self._cur_pl, 'key_dir',
+                                      self._pl_keydir_cb.itemData(i))
+            if self._cur_pl else None)
+        key_layout.addWidget(self._pl_keydir_cb)
         layout.addLayout(key_layout)
+
+        deg_row = QHBoxLayout()
+        deg_row.addWidget(QLabel('Scale steps'))
+        self._pl_degree_spin = QSpinBox()
+        self._pl_degree_spin.setRange(-21, 21)
+        self._pl_degree_spin.setToolTip(
+            "Shift by steps of the pattern's scale (+2 = a third up within "
+            "the key, -2 = a third down). Out-of-scale notes keep their "
+            "chromatic offset.")
+        self._pl_degree_spin.valueChanged.connect(
+            lambda v: self._update_pl(self._cur_pl, 'degree_shift', int(v))
+            if self._cur_pl else None)
+        deg_row.addWidget(self._pl_degree_spin)
+        layout.addLayout(deg_row)
+
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel('Mode'))
+        self._pl_mode_cb = QComboBox()
+        self._pl_mode_cb.addItem('(pattern)', None)
+        for name in SCALES:
+            self._pl_mode_cb.addItem(name, name)
+        self._pl_mode_cb.setToolTip(
+            "Remap the pattern's scale degrees onto this scale (same root), "
+            "e.g. major -> minor. Different-size scales snap to the nearest "
+            "scale tone.")
+        self._pl_mode_cb.currentIndexChanged.connect(
+            lambda i: self._update_pl(self._cur_pl, 'target_scale',
+                                      self._pl_mode_cb.itemData(i))
+            if self._cur_pl else None)
+        mode_row.addWidget(self._pl_mode_cb)
+        layout.addLayout(mode_row)
 
         shift_row = QHBoxLayout()
         shift_row.addWidget(QLabel('Shift'))
@@ -535,7 +578,8 @@ class TrackPanel(QFrame):
     def _update_placement_melodic(self, pl):
         self._cur_pl = pl
         s = self.state
-        for w in (self._pl_key_cb, self._pl_shift_spin, self._pl_repeats_spin):
+        for w in (self._pl_key_cb, self._pl_shift_spin, self._pl_repeats_spin,
+                  self._pl_keydir_cb, self._pl_degree_spin, self._pl_mode_cb):
             w.blockSignals(True)
         if pl.target_key:
             try:
@@ -546,13 +590,24 @@ class TrackPanel(QFrame):
             self._pl_key_cb.setCurrentIndex(0)
         self._pl_shift_spin.setValue(int(pl.transpose))
         self._pl_repeats_spin.setValue(int(pl.repeats))
-        for w in (self._pl_key_cb, self._pl_shift_spin, self._pl_repeats_spin):
+        self._pl_keydir_cb.setCurrentIndex(
+            max(0, self._pl_keydir_cb.findData(pl.key_dir or 'up')))
+        self._pl_degree_spin.setValue(int(pl.degree_shift or 0))
+        self._pl_mode_cb.setCurrentIndex(
+            max(0, self._pl_mode_cb.findData(pl.target_scale)))
+        for w in (self._pl_key_cb, self._pl_shift_spin, self._pl_repeats_spin,
+                  self._pl_keydir_cb, self._pl_degree_spin, self._pl_mode_cb):
             w.blockSignals(False)
-        pat = s.find_pattern(pl.pattern_id)
+        pat = s.placement_pattern(pl)
         ts = s.compute_transpose(pl)
         pk = pat.key if pat else 'C'
         ps = pat.scale if pat else 'major'
-        self._pl_info_lbl.setText(f'Base: {pk} {ps} -> total shift: {ts} semi')
+        info = f'Base: {pk} {ps} -> {ts:+d} semi'
+        if pl.degree_shift:
+            info += f', {pl.degree_shift:+d} steps'
+        if pl.target_scale and pl.target_scale != ps:
+            info += f', as {pl.target_scale}'
+        self._pl_info_lbl.setText(info)
 
     def _on_pl_key_change(self, idx):
         pl = self._cur_pl

@@ -35,5 +35,5 @@ def test_save_is_atomic_and_keeps_file_mode(tmp_path):
     os.chmod(song, 0o644)
     project_io.save_project(s, str(song))
     assert stat.S_IMODE(song.stat().st_mode) == 0o644
-    assert json.loads(song.read_text())['v'] == 3
+    assert 'patterns' in json.loads(song.read_text())   # complete, valid JSON
     assert [p.name for p in tmp_path.iterdir()] == ['song.json']  # no temp left
