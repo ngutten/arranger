@@ -658,6 +658,60 @@ def _load_plugins_dir() -> None:
 _load_plugins_dir()
 
 
+def _control_input_ports(node_type: str):
+    """Ids of a plugin's control INPUT ports, or None if unknown."""
+    from ..graph_editor.graph_model import get_plugin_descriptor
+    desc = get_plugin_descriptor(node_type)
+    if not desc:
+        return None
+    return {p.get("id") for p in desc.get("ports", [])
+            if p.get("type") == "control" and p.get("role") == "input"}
+
+
+def _control_port_default(node_type: str, key: str):
+    from ..graph_editor.graph_model import get_plugin_descriptor
+    for p in (get_plugin_descriptor(node_type) or {}).get("ports", []):
+        if p.get("id") == key and isinstance(p.get("default"), (int, float)):
+            return float(p["default"])
+    return None
+
+
+def split_graph_payload(payload: dict):
+    """Split a set_graph payload into (structure, values).
+
+    values: {(node_id, param): float} for numeric params that are control
+    INPUT ports of the node's plugin. The engine applies those at activate()
+    via set_param, so changing one only needs a set_param — not a rebuild
+    that throws away voices, tails and loaded models.
+    structure: everything else (ids, types, connections, string config,
+    channel_count, numeric params a plugin reads only in configure()).
+    Unknown node types keep ALL params in structure (safe: rebuild).
+    bpm is dropped from structure: mark_dirty sends set_bpm separately.
+    """
+    values = {}
+    nodes = []
+    for n in payload.get("nodes", []):
+        n2 = dict(n)
+        params = n.get("params")
+        if params:
+            ports = _control_input_ports(n.get("type", ""))
+            kept = {}
+            for k, v in params.items():
+                if (ports is not None and k in ports
+                        and isinstance(v, (int, float)) and not isinstance(v, bool)):
+                    values[(n["id"], k)] = float(v)
+                else:
+                    kept[k] = v
+            if kept:
+                n2["params"] = kept
+            else:
+                n2.pop("params", None)   # {} and absent mean the same
+        nodes.append(n2)
+    structure = {k: v for k, v in payload.items() if k not in ("nodes", "bpm")}
+    structure["nodes"] = nodes
+    return structure, values
+
+
 class BindingEngine:
 
     def __init__(self, state, settings: Optional[Settings] = None):
@@ -672,7 +726,9 @@ class BindingEngine:
         self._sf2_path: Optional[str] = None
         self._graph_loaded             = False
         self._graph_track_ids          = frozenset()
-        self._last_graph_hash          = ""
+        self._last_graph_hash          = ""   # hash of graph STRUCTURE
+        self._last_param_values: dict  = {}   # (node_id, port) -> float sent
+        self._graph_rebuilds           = 0    # set_graph sends (observability)
         self._send_lock                = threading.Lock()
 
         # Cache playing state so is_playing doesn't need a round-trip every call.
@@ -721,13 +777,25 @@ class BindingEngine:
             return self.state.signal_graph.to_server_dict(bpm=self.state.bpm)
         return _build_graph(self.state, self._sf2_path)
 
+    def _send_graph(self, payload: dict):
+        """Send a full set_graph and remember its structure hash + values."""
+        import hashlib
+        structure, values = split_graph_payload(payload)
+        resp = self._send(payload)
+        if resp is not None and resp.get("status") == "ok":
+            self._graph_rebuilds += 1
+            self._last_graph_hash = hashlib.md5(
+                json.dumps(structure, sort_keys=True).encode()).hexdigest()
+            self._last_param_values = values
+        return resp
+
     def load_sf2(self, sf2_path: str) -> bool:
         self._sf2_path = sf2_path
         if self.state.signal_graph is not None:
             for node in self.state.signal_graph.nodes:
                 if node.node_type == "fluidsynth" and node.is_default_synth:
                     node.params["sf2_path"] = sf2_path
-        resp = self._send(self._graph_payload())
+        resp = self._send_graph(self._graph_payload())
         ok = resp is not None and resp.get("status") == "ok"
         if ok:
             self._graph_loaded    = True
@@ -739,7 +807,7 @@ class BindingEngine:
         if not self._graph_loaded or current != self._graph_track_ids:
             if self.state.signal_graph is not None:
                 self.state.signal_graph.sync_track_sources(self.state, self._sf2_path)
-            resp = self._send(self._graph_payload())
+            resp = self._send_graph(self._graph_payload())
             if resp and resp.get("status") == "ok":
                 self._graph_loaded    = True
                 self._graph_track_ids = current
@@ -754,23 +822,40 @@ class BindingEngine:
             self.state.signal_graph.sync_pattern_sources(self.state)
 
         payload = self._graph_payload()
-        # Hash the graph payload to detect structural changes.
-        # Only send set_graph if the structure actually changed —
-        # avoids destroying/recreating plugin instances (expensive for
-        # plugins like DiffSinger that load ONNX models on activate).
-        import json as _json
-        payload_str = _json.dumps(payload, sort_keys=True)
+        # Only a STRUCTURAL change (nodes, types, wiring, config) rebuilds the
+        # graph: a rebuild recreates every plugin instance (cut voices, lost
+        # reverb tails, ONNX reloads). Knob values that are control ports go
+        # out as set_param diffs instead — so tweaking a knob while looping and
+        # then editing a note no longer rebuilds everything.
         import hashlib
-        graph_hash = hashlib.md5(payload_str.encode()).hexdigest()
+        structure, values = split_graph_payload(payload)
+        graph_hash = hashlib.md5(
+            json.dumps(structure, sort_keys=True).encode()).hexdigest()
 
         if graph_hash != self._last_graph_hash:
-            resp = self._send(payload)
+            resp = self._send_graph(payload)
             if resp is None or resp.get("status") != "ok":
                 print(f"[BindingEngine] set_graph failed: {resp}")
                 return
             self._graph_loaded    = True
             self._graph_track_ids = self._current_track_ids()
-            self._last_graph_hash = graph_hash
+        else:
+            for (nid, key), v in values.items():
+                if self._last_param_values.get((nid, key)) != v:
+                    self.set_param(nid, key, v)
+            # A key that disappeared means "back to the plugin default"
+            # (e.g. undo past the first tweak): send the descriptor default,
+            # or rebuild if we can't know it.
+            gone = set(self._last_param_values) - set(values)
+            if gone:
+                types = {n["id"]: n.get("type", "") for n in payload.get("nodes", [])}
+                for nid, key in gone:
+                    d = _control_port_default(types.get(nid, ""), key)
+                    if d is None:
+                        self._last_graph_hash = ""
+                        return self.mark_dirty()
+                    self.set_param(nid, key, d)
+                    self._last_param_values.pop((nid, key), None)
 
         self._send({"cmd": "set_bpm", "bpm": self.state.bpm})
 
@@ -898,6 +983,8 @@ class BindingEngine:
     def set_param(self, node_id: str, param_id: str, value: float):
         self._send({"cmd": "set_param", "node_id": node_id,
                     "param_id": param_id, "value": value})
+        # Remember what the engine has, so mark_dirty doesn't resend it.
+        self._last_param_values[(node_id, param_id)] = float(value)
 
     def get_node_data(self, node_id: str, port_id: str = "history") -> list:
         resp = self._send({"cmd": "get_node_data", "node_id": node_id,

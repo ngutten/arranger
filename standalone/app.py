@@ -1031,9 +1031,11 @@ class App(QMainWindow):
         if self._ui_debug.ENABLED:
             self._notify_log.append(source)
 
-        # Mark engine dirty so schedule rebuilds on next audio callback
+        # Re-sync the engine (schedule, and graph if its structure changed)
+        # while playing — coalesced to once per event-loop turn, so a burst of
+        # notifies (drags, multi-step ops) costs one rebuild, not N.
         if self.engine and self.state.playing:
-            self.engine.mark_dirty()
+            self._schedule_engine_sync()
 
         # Capture undo snapshot for certain actions (synchronous, reads AppState not widgets)
         if self._is_undoable(source) and not getattr(self, '_suppress_undo', False):
@@ -1048,6 +1050,17 @@ class App(QMainWindow):
 
         # Coalesce UI refresh — schedule once, skip if already pending
         self._schedule_refresh()
+
+    def _schedule_engine_sync(self):
+        if getattr(self, '_engine_sync_pending', False):
+            return
+        self._engine_sync_pending = True
+        QTimer.singleShot(0, self._do_engine_sync)
+
+    def _do_engine_sync(self):
+        self._engine_sync_pending = False
+        if self.engine and self.state.playing:
+            self.engine.mark_dirty()
 
     def _schedule_refresh(self):
         """Schedule a UI refresh for the end of the current event batch.
