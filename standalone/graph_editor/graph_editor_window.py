@@ -16,7 +16,7 @@ Add Node dropdown is hierarchical:
   Sources
     → Track Source  (auto-managed; greyed out — tracks come from sequencer)
     → Control Source
-  Synthesizers
+  Instruments
     → FluidSynth
     → Sine (debug)
     → Sampler  [future]
@@ -212,14 +212,9 @@ class GraphEditorWindow(QWidget):
         src_menu.addAction("Beat Pattern Source").triggered.connect(
             lambda: self._add_node("beat_pattern_source"))
 
-        # Synthesizers
-        synth_menu = menu.addMenu("Synthesizers")
-        synth_menu.addAction("FluidSynth").triggered.connect(
-            lambda: self._add_node("fluidsynth"))
-        synth_menu.addAction("Sine (debug)").triggered.connect(
-            lambda: self._add_node("sine"))
-        synth_menu.addAction("Sampler").triggered.connect(
-            lambda: self._add_node("sampler"))
+        # Instruments — every synth in one place (filled in
+        # _populate_plugin_menu from the plugin descriptors).
+        instruments_menu = menu.addMenu("Instruments")
 
         # Utilities
         util_menu = menu.addMenu("Utilities")
@@ -238,31 +233,60 @@ class GraphEditorWindow(QWidget):
         # Add plugins from the descriptor cache that aren't already in the
         # hardcoded menus above.
         self._plugin_menu_placeholder = menu  # store ref for dynamic rebuild
-        self._populate_plugin_menu(menu)
+        self._populate_plugin_menu(menu, instruments_menu)
 
         return menu
 
-    def _populate_plugin_menu(self, menu: QMenu) -> None:
-        """Add registered plugins to the Add Node menu, grouped by category.
+    # Synths that still use legacy short node types (with special add-time
+    # handling in _add_node); listed in Instruments alongside the plugins.
+    _LEGACY_INSTRUMENTS = {
+        "builtin.fluidsynth": ("FluidSynth", "fluidsynth"),
+        "builtin.sampler":    ("Sampler", "sampler"),
+        "builtin.sine":       ("Sine (debug)", "sine"),
+    }
+    # Fold one-off plugin categories into the main groups so the Plugins
+    # menu isn't a row of single-item submenus.
+    _CATEGORY_ALIASES = {
+        "Generators": "Control", "Monitors": "Control", "Outputs": "Event",
+    }
 
-        Skips plugins whose short name is already in the hardcoded menus
-        (sine, mixer, control_source, fluidsynth) to avoid
-        duplicates during the transition period.
-        """
+    def _populate_plugin_menu(self, menu: QMenu, instruments_menu: QMenu) -> None:
+        """Fill Instruments (all 'Synth' plugins) and Plugins (the rest,
+        grouped by category) from the registered plugin descriptors."""
         from .graph_model import _plugin_descriptors
 
-        # Types already represented in the hardcoded menus
-        _hardcoded = {"builtin.sine", "builtin.mixer", 
-                      "builtin.control_source", "builtin.fluidsynth",
-                      "builtin.sampler"}
+        # Represented by hardcoded entries elsewhere in the menu
+        _elsewhere = {"builtin.mixer", "builtin.control_source"}
 
-        # Group remaining plugins by category
+        instruments = []          # (label, callback)
         by_cat: dict[str, list[dict]] = {}
         for pid, desc in _plugin_descriptors.items():
-            if pid in _hardcoded:
+            if pid in _elsewhere:
                 continue
             cat = desc.get("category", "Other")
+            if cat == "Synth":
+                if pid in self._LEGACY_INSTRUMENTS:
+                    label, legacy = self._LEGACY_INSTRUMENTS[pid]
+                    instruments.append(
+                        (label, lambda checked=False, t=legacy: self._add_node(t)))
+                else:
+                    name = desc.get("display_name", pid)
+                    instruments.append(
+                        (name, lambda checked=False, p=pid, n=name, d=desc:
+                         self._add_plugin_node(p, n, d)))
+                continue
+            cat = self._CATEGORY_ALIASES.get(cat, cat)
             by_cat.setdefault(cat, []).append(desc)
+
+        # Without descriptors (no engine yet) still offer the legacy synths.
+        if not instruments:
+            for pid, (label, legacy) in self._LEGACY_INSTRUMENTS.items():
+                instruments.append(
+                    (label, lambda checked=False, t=legacy: self._add_node(t)))
+        # Debug sine last; everything else alphabetical.
+        instruments.sort(key=lambda it: (it[0].startswith("Sine"), it[0].lower()))
+        for label, cb in instruments:
+            instruments_menu.addAction(label).triggered.connect(cb)
 
         if not by_cat:
             return
