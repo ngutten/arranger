@@ -84,7 +84,7 @@ def create_midi(arr, tpb=480, tempo_map=None):
     """Create MIDI file bytes from an arrangement dict.
 
     arr should have: bpm, tsNum, tsDen, tracks[]
-    Each track: name, channel, bank, program, volume, placements[]
+    Each track: name, channel, bank, program, volume, pan, placements[]
     Each placement: pattern{notes[], length}, time, transpose, repeats
 
     tempo_map: optional list of (beat, bpm) tuples for tempo automation.
@@ -120,6 +120,13 @@ def create_midi(arr, tpb=480, tempo_map=None):
         evs.append((0, bytes([0xB0 | ch, 0, (bank >> 7) & 0x7F])))
         evs.append((0, bytes([0xB0 | ch, 0x20, bank & 0x7F])))
         evs.append((0, bytes([0xC0 | ch, prog & 0x7F])))
+        # Mixer state: CC7 volume (same GM semantics the engine uses) and
+        # CC10 pan (-1..+1 -> 0..127, centre 64).
+        vol = max(0, min(127, int(round(trk.get('volume', 100)))))
+        evs.append((0, bytes([0xB0 | ch, 0x07, vol])))
+        pan = float(trk.get('pan', 0.0))
+        cc10 = max(0, min(127, int(round(64 + pan * 63.5))))
+        evs.append((0, bytes([0xB0 | ch, 0x0A, cc10])))
         nm = trk.get('name', '').encode('ascii', errors='replace')[:127]
         evs.append((0, bytes([0xFF, 0x03, len(nm)]) + nm))
 

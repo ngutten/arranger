@@ -94,6 +94,17 @@ def test_round_trip_single_track():
     assert by_pitch[67].duration == pytest.approx(2.0)
 
 
+def test_round_trip_mixer_volume_and_pan():
+    """Track volume (CC7) and pan (CC10) survive export -> import."""
+    t = _track('Piano', 3, 0, [_placement([_note(60, 0, 1)])])
+    t['volume'] = 40
+    t['pan'] = -1.0
+    out = midi_to_arrangement(parse_midi(create_midi(_build_arr(tracks=[t]))))
+    got = out['tracks'][0]
+    assert got['volume'] == 40
+    assert got['pan'] == pytest.approx(-1.0, abs=0.01)
+
+
 def test_round_trip_two_tracks_different_channels():
     arr = _build_arr(tracks=[
         _track('Piano', 0, 0, [_placement([_note(60, 0, 1)])]),

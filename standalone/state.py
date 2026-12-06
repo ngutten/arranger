@@ -986,7 +986,7 @@ class AppState:
         for t in self.tracks:
             trk = {
                 'name': t.name, 'channel': t.channel, 'bank': t.bank,
-                'program': t.program, 'volume': t.volume,
+                'program': t.program, 'volume': t.volume, 'pan': t.pan,
                 'placements': [],
             }
             for p in self.placements:
@@ -1020,12 +1020,14 @@ class AppState:
                 if not grid or not any(v > 0 for v in grid):
                     continue
                 step_dur = pat.length / len(grid)
+                # BeatTrack.volume is a velocity scale (%) — same as the engine.
+                vscale = (bt.volume if bt.volume is not None else 100) / 100.0
                 notes = []
                 for i, v in enumerate(grid):
                     if v > 0:
                         notes.append({
                             'pitch': inst.pitch,
-                            'velocity': v,
+                            'velocity': max(1, min(127, int(round(v * vscale)))),
                             'start': i * step_dur,
                             'duration': step_dur * 0.8,
                         })

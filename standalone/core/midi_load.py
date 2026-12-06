@@ -126,6 +126,8 @@ def midi_to_arrangement(parsed: dict) -> dict:
         ch_program = [0] * 16
         ch_bank_msb = [0] * 16
         ch_bank_lsb = [0] * 16
+        ch_volume = [100] * 16     # CC7 (first value before notes wins)
+        ch_pan = [64] * 16         # CC10
         per_ch = {}        # ch -> arranger track dict
         active = {}        # (ch, pitch) -> (start_tick, vel)
 
@@ -144,6 +146,8 @@ def midi_to_arrangement(parsed: dict) -> dict:
                 name = f'Track ch{ch + 1}'
             per_ch[ch] = {
                 'name': name, 'channel': ch, 'bank': bank, 'program': prog,
+                'volume': ch_volume[ch],
+                'pan': max(-1.0, min(1.0, (ch_pan[ch] - 64) / 63.5)),
                 'notes': [], '_last_tick': 0,
             }
             return per_ch[ch]
@@ -219,6 +223,15 @@ def midi_to_arrangement(parsed: dict) -> dict:
                     ch_bank_msb[ch] = d2
                 elif d1 == 32:
                     ch_bank_lsb[ch] = d2
+                elif d1 == 7:
+                    ch_volume[ch] = d2
+                elif d1 == 10:
+                    ch_pan[ch] = d2
+                # Initial mix state (before any note) becomes the track's
+                # volume/pan; later CC moves are performance automation.
+                if ch in per_ch and not per_ch[ch]['notes']:
+                    per_ch[ch]['volume'] = ch_volume[ch]
+                    per_ch[ch]['pan'] = max(-1.0, min(1.0, (ch_pan[ch] - 64) / 63.5))
                 # Refresh bank on existing-but-empty arranger track
                 if ch in per_ch and not per_ch[ch]['notes']:
                     per_ch[ch]['bank'] = (
@@ -400,7 +413,8 @@ def import_midi(state, path: str, *, segment: bool = True) -> dict:
             channel=t['channel'],
             bank=t['bank'],
             program=t['program'],
-            volume=100,
+            volume=t.get('volume', 100),
+            pan=round(t.get('pan', 0.0), 3),
         )
         state.tracks.append(track)
 
