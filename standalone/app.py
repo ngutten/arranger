@@ -1441,6 +1441,14 @@ class App(QMainWindow):
             self.state.signal_graph.remove_track_source(btid)
             self._push_graph_to_engine()
 
+    def delete_automation_track(self, atid):
+        """Delete an automation track and its placements."""
+        deleted_ids = trk_ops.delete_automation_track(self.state, atid)
+        self.arrangement.selected_automation_placements = [
+            p for p in self.arrangement.selected_automation_placements
+            if p.id not in deleted_ids
+        ]
+
     def add_automation_track(self):
         """Create a new automation track via dialog."""
         from .ui.automation_dialogs import AutomationTrackDialog

@@ -751,6 +751,34 @@ class Variation:
         )
 
 
+class _ExclusivePatternSelection:
+    """Descriptor for the four 'which pattern is selected' slots.
+
+    Melodic pattern, variation, beat pattern and automation pattern
+    selections are mutually exclusive: setting one to a value clears the
+    other three. Previously each call site cleared the others by hand and
+    several forgot sel_variation, leaving e.g. a variation AND an automation
+    pattern selected — and a click in the arrangement placed the variation.
+    """
+    SLOTS = ('sel_pat', 'sel_variation', 'sel_beat_pat', 'sel_auto_pat')
+
+    def __set_name__(self, owner, name):
+        self.name = name
+        self.attr = '_' + name
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        return obj.__dict__.get(self.attr)
+
+    def __set__(self, obj, value):
+        if value is not None:
+            for other in self.SLOTS:
+                if other != self.name:
+                    obj.__dict__['_' + other] = None
+        obj.__dict__[self.attr] = value
+
+
 class AppState:
     """Central application state with observer pattern for UI updates.
 
@@ -762,6 +790,11 @@ class AppState:
     wraps the new list in an IndexedList, so all existing code that
     filters via comprehension continues to work unchanged.
     """
+
+    sel_pat = _ExclusivePatternSelection()
+    sel_variation = _ExclusivePatternSelection()
+    sel_beat_pat = _ExclusivePatternSelection()
+    sel_auto_pat = _ExclusivePatternSelection()
 
     # Names of collections that should be IndexedList-wrapped.
     _COLLECTIONS = (

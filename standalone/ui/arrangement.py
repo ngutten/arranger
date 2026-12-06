@@ -874,24 +874,41 @@ class TrackLabelsWidget(QWidget):
             y = event.pos().y()
             self._on_track_right_click(y)
 
+    def _row_at(self, y):
+        """('track'|'beat'|'auto', id) for the label row under y, or None.
+        Rows are melodic tracks, then beat tracks, then automation tracks."""
+        s = self.parent_arr.state
+        i = int(y // self.parent_arr.TH)
+        for kind, rows in (('track', s.tracks), ('beat', s.beat_tracks),
+                           ('auto', s.automation_tracks)):
+            if 0 <= i < len(rows):
+                return kind, rows[i].id
+            i -= len(rows)
+        return None
+
     def _on_track_click(self, y):
-        ti = int(y // self.parent_arr.TH)
-        if ti < len(self.parent_arr.state.tracks):
-            self.parent_arr._select_track(self.parent_arr.state.tracks[ti].id)
+        row = self._row_at(y)
+        if row is None:
+            return
+        kind, rid = row
+        if kind == 'track':
+            self.parent_arr._select_track(rid)
+        elif kind == 'beat':
+            self.parent_arr._select_beat_track(rid)
         else:
-            bti = ti - len(self.parent_arr.state.tracks)
-            if 0 <= bti < len(self.parent_arr.state.beat_tracks):
-                self.parent_arr._select_beat_track(self.parent_arr.state.beat_tracks[bti].id)
+            self.parent_arr.state.sel_auto_trk = rid
+            self.parent_arr.state.notify('sel_auto_trk')
+            self.update()
 
     def _on_track_right_click(self, y):
-        ti = int(y // self.parent_arr.TH)
-        if ti < len(self.parent_arr.state.tracks):
-            tid = self.parent_arr.state.tracks[ti].id
-            self.parent_arr.app.delete_track(tid)
-        else:
-            bti = ti - len(self.parent_arr.state.tracks)
-            if 0 <= bti < len(self.parent_arr.state.beat_tracks):
-                self.parent_arr.app.delete_beat_track(self.parent_arr.state.beat_tracks[bti].id)
+        # Right-click deletes, consistently for every track kind.
+        row = self._row_at(y)
+        if row is None:
+            return
+        kind, rid = row
+        app = self.parent_arr.app
+        {'track': app.delete_track, 'beat': app.delete_beat_track,
+         'auto': app.delete_automation_track}[kind](rid)
 
     def paintEvent(self, event):
         painter = QPainter(self)

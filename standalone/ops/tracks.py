@@ -79,3 +79,20 @@ def delete_beat_instrument(state, iid):
         if iid in pat.grid:
             del pat.grid[iid]
     state.notify('beat_kit')
+
+
+def delete_automation_track(state, atid):
+    """Delete an automation track and its placements.
+
+    Returns set of deleted automation placement IDs.
+    """
+    deleted_ids = {p.id for p in state.automation_placements if p.track_id == atid}
+    state.automation_placements = [p for p in state.automation_placements
+                                   if p.track_id != atid]
+    state.automation_tracks = [t for t in state.automation_tracks if t.id != atid]
+    if state.sel_auto_trk == atid:
+        state.sel_auto_trk = None
+    if state.sel_auto_pl in deleted_ids:
+        state.sel_auto_pl = None
+    state.notify('automation_track_deleted')
+    return deleted_ids

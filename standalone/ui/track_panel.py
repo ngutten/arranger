@@ -1134,17 +1134,7 @@ class TrackPanel(QFrame):
 
     def _del_automation_track(self, track_id):
         """Delete automation track and its placements."""
-        # Remove placements on this track
-        self.state.automation_placements = [
-            p for p in self.state.automation_placements if p.track_id != track_id
-        ]
-        # Remove track
-        self.state.automation_tracks = [
-            t for t in self.state.automation_tracks if t.id != track_id
-        ]
-        if self.state.sel_auto_trk == track_id:
-            self.state.sel_auto_trk = None
-        self.state.notify('automation_track_deleted')
+        self.app.delete_automation_track(track_id)
 
 
 class ColorDot(QWidget):
