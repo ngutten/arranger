@@ -25,7 +25,11 @@ from .core.sf2 import SF2Info, scan_directory
 from .core.midi import create_midi
 from .core.midi_load import import_midi as midi_import
 from .core.audio import render_fluidsynth, render_basic, AudioPlayer
-from .core.settings import Settings
+from .core.settings import Settings, CONFIG_PATH
+
+# Recovery copy written every minute and on close. Lives next to settings so it
+# no longer depends on the launch directory.
+AUTOSAVE_PATH = CONFIG_PATH.parent / 'autosave.json'
 
 try:
     from .core.engine import AudioEngine
@@ -69,6 +73,12 @@ except Exception:
 class App(QMainWindow):
     """Main application - owns the state, creates the window, coordinates UI."""
 
+    # (kind, title, text) from worker threads -> message box on the UI thread.
+    # QTimer.singleShot from a plain Python thread never fires (no event loop),
+    # which used to swallow export errors silently.
+    _worker_message = Signal(str, str, str)
+    _legacy_playback_started = Signal()
+
     def __init__(self, instruments_dir=None):
         super().__init__()
         self.state = AppState()
@@ -81,22 +91,21 @@ class App(QMainWindow):
 
         # Undo/redo system
         self.undo_stack = UndoStack(max_size=100)
-        self._undo_triggers = {
-            'pattern_dialog', 'beat_pattern_dialog',
-            'placement_edit', 'beat_placement_edit', 
-            'del_pl', 'del_beat_pl',
-            'placement_added', 'beat_placement_added',
-            'note_edit', 'note_add',  # Piano roll edits
-            'piano_roll_edit', 'beat_grid_edit',
-            'expression_edit',  # Pattern expression-lane curve edits
-
-            'track_deleted', 'beat_track_deleted',
-            'ts', 'cut_placements', 'paste_placements', 'delete_placements',
-            # Automation undo triggers
-            'automation_edit', 'automation_pattern_dialog',
-            'automation_track_dialog', 'del_auto_pat', 'dup_auto_pat',
-            'automation_placement_edit', 'automation_placement_added',
+        # Undo policy: every state.notify() is an undoable edit EXCEPT pure
+        # view/selection/transport changes listed here (and any 'sel_*').
+        # Default-undoable so new edit actions can't silently fall out of undo.
+        self._undo_exempt = {
+            None, 'undo', 'redo', 'selection_changed', 'loop_markers',
+            'overlay_mode',
         }
+        # Sources that fire continuously during a drag / fader move: repeated
+        # notifies within _UNDO_COALESCE_S collapse into ONE undo step.
+        self._undo_coalesce = {
+            'expression_edit', 'master', 'track_settings',
+            'beat_track_settings', 'automation_edit', 'graph_param',
+        }
+        self._last_undo_src = None
+        self._last_undo_t = 0.0
 
         # Realtime audio engine
         self.engine = None  # initialized in _init_engine()
@@ -132,7 +141,7 @@ class App(QMainWindow):
         self._bind_keys()
         self._init_state()
         
-        self.new_project()
+        self.new_project(confirm=False)
         
         # Connect state observer — must be after _init_state so engine exists
         self.state.on_change(self._on_state_change)
@@ -156,9 +165,12 @@ class App(QMainWindow):
             ui_debug.log("UI debug instrumentation ON")
 
         # Capture initial state for undo
-        self._push_undo("init")
+        self._reset_undo()
         
         # Timer for auto-save functionality
+        self._worker_message.connect(self._show_worker_message)
+        self._legacy_playback_started.connect(self._start_legacy_playhead)
+        self._autosave_text = None
         self.autosave_timer = QTimer(self)
         self.autosave_timer.timeout.connect(self._auto_save)
         self.autosave_timer.start(60000)
@@ -183,7 +195,39 @@ class App(QMainWindow):
     
     # Autosave functionality
     def _auto_save(self):
-        project_io.save_project(self.state, "autosave.json")
+        """Write a recovery copy to AUTOSAVE_PATH. Never changes the current
+        project path (Save keeps targeting the file the user opened/saved)."""
+        try:
+            self._autosave_text = project_io.write_autosave(
+                self.state, str(AUTOSAVE_PATH), self._autosave_text)
+        except Exception as exc:
+            print(f"[App] autosave failed: {exc}")
+
+    def _show_worker_message(self, kind, title, text):
+        (QMessageBox.warning if kind == 'warning' else QMessageBox.critical)(
+            self, title, text)
+
+    def _mark_clean(self, text=None):
+        """Record the current project as the saved/loaded baseline."""
+        self._clean_text = text if text is not None else self.state.to_json()
+
+    def is_modified(self) -> bool:
+        base = getattr(self, '_clean_text', None)
+        return base is not None and self.state.to_json() != base
+
+    def _confirm_discard(self, action: str) -> bool:
+        """If there are unsaved changes, ask Save / Discard / Cancel.
+        Returns True when it is OK to proceed with ``action``."""
+        if not self.is_modified():
+            return True
+        btn = QMessageBox.question(
+            self, 'Unsaved changes',
+            f'The project has unsaved changes. Save before {action}?',
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save)
+        if btn == QMessageBox.Save:
+            return bool(self.save_project_current())
+        return btn == QMessageBox.Discard
         
     def _setup_theme(self):
         """Configure Qt stylesheet for dark mode."""
@@ -869,6 +913,10 @@ class App(QMainWindow):
         self._sel_graph_canvas.selection_changed.connect(
             self._on_graph_node_selected)
         self._sel_graph_canvas.params_in_inspector = True
+        # Knob tweaks take the set_param fast path (no graph_changed); record
+        # them for undo, coalesced so one drag = one step.
+        self._sel_graph_canvas.param_changed.connect(
+            lambda *_: self._push_undo('graph_param'))
         self._graph_placeholder.hide()
         self.graph_page_layout.addWidget(self._graph_editor_window)
 
@@ -935,7 +983,7 @@ class App(QMainWindow):
     def _on_graph_model_changed(self, model) -> None:
         """Called when the graph editor makes a live change."""
         # model is the same object as self.state.signal_graph (edited in-place)
-        pass
+        self._push_undo('graph_edit')
         self.track_panel.refresh()
 
     def _on_state_change(self, source=None):
@@ -953,8 +1001,7 @@ class App(QMainWindow):
             self.engine.mark_dirty()
 
         # Capture undo snapshot for certain actions (synchronous, reads AppState not widgets)
-        if (source in self._undo_triggers
-                and not getattr(self, '_suppress_undo', False)):
+        if self._is_undoable(source) and not getattr(self, '_suppress_undo', False):
             self._push_undo(source)
 
         # Notify plugin host so live-mode blocks can mark-stale / rerun.
@@ -1017,12 +1064,36 @@ class App(QMainWindow):
             self.mixer_view.refresh()
         self.track_panel.refresh()
     
+    _UNDO_COALESCE_S = 0.75
+
+    def _is_undoable(self, source) -> bool:
+        if source in self._undo_exempt:
+            return False
+        return not (isinstance(source, str) and source.startswith('sel_'))
+
     def _push_undo(self, source=None):
-        """Push current state onto undo stack."""
-        if source in ('undo', 'redo'):
-            return  # Don't capture during undo/redo
+        """Push current state onto undo stack (coalescing drags, skipping no-ops)."""
+        if source in ('undo', 'redo') or getattr(self, '_restoring_undo', False):
+            return
+        import time
         snapshot = capture_state(self.state)
-        self.undo_stack.push(snapshot)
+        if snapshot == self.undo_stack.top():
+            return   # nothing actually changed (e.g. a refresh-only notify)
+        now = time.monotonic()
+        if (source in self._undo_coalesce and source == self._last_undo_src
+                and now - self._last_undo_t < self._UNDO_COALESCE_S
+                and self.undo_stack.pointer > 0):
+            self.undo_stack.replace_top(snapshot)
+        else:
+            self.undo_stack.push(snapshot)
+        self._last_undo_src, self._last_undo_t = source, now
+
+    def _reset_undo(self):
+        """Start a fresh history (after New / Open / Import): undo must never
+        resurrect the previous project's content into this one."""
+        self.undo_stack.clear()
+        self._last_undo_src = None
+        self.undo_stack.push(capture_state(self.state))
 
     @contextmanager
     def undo_group(self, label: str):
@@ -1044,37 +1115,59 @@ class App(QMainWindow):
     
     def do_undo(self):
         """Undo the last action."""
-        if not self.undo_stack.can_undo():
-            return
-        snapshot = self.undo_stack.undo()
-        if snapshot:
-            restore_state(self.state, snapshot)
-            # Clear all selections to avoid ghost selections
-            self.piano_roll.clear_selection()
-            self.arrangement.selected_placements = []
-            self.arrangement.selected_beat_placements = []
-            self.arrangement.selected_automation_placements = []
-            # Mark engine dirty directly, skip the notify→schedule path
-            if self.engine and self.state.playing:
-                self.engine.mark_dirty()
-            self._refresh_all()
-    
+        if self.undo_stack.can_undo():
+            self._apply_undo_snapshot(self.undo_stack.undo())
+
     def do_redo(self):
         """Redo the last undone action."""
-        if not self.undo_stack.can_redo():
+        if self.undo_stack.can_redo():
+            self._apply_undo_snapshot(self.undo_stack.redo())
+
+    def _apply_undo_snapshot(self, snapshot):
+        if not snapshot:
             return
-        
-        snapshot = self.undo_stack.redo()
-        if snapshot:
-            restore_state(self.state, snapshot)
-            # Clear all selections to avoid ghost selections
-            self.piano_roll.clear_selection()
-            self.arrangement.selected_placements = []
-            self.arrangement.selected_beat_placements = []
-            self.arrangement.selected_automation_placements = []
-            if self.engine and self.state.playing:
-                self.engine.mark_dirty()
-            self._refresh_all()
+        self._restoring_undo = True
+        try:
+            graph_result = restore_state(self.state, snapshot)
+        finally:
+            self._restoring_undo = False
+        self._last_undo_src = None   # never coalesce across an undo boundary
+        # Clear all selections to avoid ghost selections
+        self.piano_roll.clear_selection()
+        self.arrangement.selected_placements = []
+        self.arrangement.selected_beat_placements = []
+        self.arrangement.selected_automation_placements = []
+        self._apply_graph_restore(graph_result)
+        # Mark engine dirty directly, skip the notify→schedule path
+        if self.engine and self.state.playing:
+            self.engine.mark_dirty()
+        self._refresh_all()
+
+    def _apply_graph_restore(self, result):
+        """Propagate an undo/redo of the signal graph to canvas + engine."""
+        if not result:
+            return
+        kind, changed, needs_push = result
+        canvas = (self._graph_editor_window._canvas
+                  if self._graph_editor_window is not None else None)
+        if kind == 'replaced':
+            if canvas is not None:
+                canvas.set_model(self.state.signal_graph)   # window.model follows
+            self.sel_graph_node = None
+        else:
+            # Param-only: push via the low-latency set_param path instead of a
+            # graph rebuild, so undoing a knob tweak while looping is seamless.
+            if self.engine and hasattr(self.engine, 'set_param'):
+                for node, key, value in changed:
+                    try:
+                        self.engine.set_param(node._server_id(), key, float(value))
+                    except Exception as exc:
+                        print(f"[App] undo set_param failed: {exc}")
+            if canvas is not None:
+                canvas._rebuild_settings_widgets()
+                canvas.update()
+        if needs_push and self.engine and not self.state.playing:
+            self.engine.mark_dirty()   # playing: the caller marks dirty
 
     def toggle_mixer(self):
         """Show/hide the mixer dock (independent of the active workspace)."""
@@ -1609,7 +1702,7 @@ class App(QMainWindow):
                 wav = render_basic(arr)
             if wav:
                 self.player.play_wav(wav)
-                QTimer.singleShot(0, self._start_legacy_playhead)
+                self._legacy_playback_started.emit()   # -> UI thread
 
         threading.Thread(target=render_and_start, daemon=True).start()
 
@@ -1694,27 +1787,36 @@ class App(QMainWindow):
         engine = self.engine
 
         def render_work():
-            if fmt == 'mp3':
-                data = export_ops.render_mp3(self.state, engine)
-                if data is None:
-                    QTimer.singleShot(0, lambda: QMessageBox.critical(
-                        self, 'Error', 'ffmpeg not available for MP3 conversion'))
-                    return
-            else:
-                data = export_ops.render_wav(self.state, engine)
-                if data is None:
-                    QTimer.singleShot(0, lambda: QMessageBox.critical(
-                        self, 'Error', 'No notes to render'))
-                    return
-
-            with open(path, 'wb') as f:
-                f.write(data)
+            warnings = []
+            try:
+                if fmt == 'mp3':
+                    data = export_ops.render_mp3(self.state, engine, warnings)
+                    if data is None:
+                        self._worker_message.emit(
+                            'critical', 'Error',
+                            'ffmpeg not available for MP3 conversion')
+                        return
+                else:
+                    data = export_ops.render_wav(self.state, engine, warnings)
+                    if data is None:
+                        self._worker_message.emit(
+                            'critical', 'Error', 'No notes to render')
+                        return
+                with open(path, 'wb') as f:
+                    f.write(data)
+            except Exception as exc:
+                self._worker_message.emit('critical', 'Export failed', str(exc))
+                return
+            for w in warnings:
+                self._worker_message.emit('warning', 'Export used fallback renderer', w)
 
         threading.Thread(target=render_work, daemon=True).start()
 
     # ---- New/Save/Load ----
 
-    def new_project(self):
+    def new_project(self, *_args, confirm=True):
+        if confirm and not self._confirm_discard('starting a new project'):
+            return
         # Resolve relative to this file so the path is correct whether running
         # from source or frozen inside a PyInstaller bundle.
         path = str(Path(__file__).resolve().parent.parent / 'defaults' / 'initial.json')
@@ -1726,6 +1828,9 @@ class App(QMainWindow):
                         self.engine.load_sf2(sf2_path)
 
                 project_io.load_project(self.state, path, sf2_loader)
+                # The template is not "the user's file": Save must prompt,
+                # never overwrite defaults/initial.json.
+                self.state._project_path = None
                 self.state.sel_pat = self.state.patterns[0].id
                 self.piano_roll.clear_selection()
                 self.topbar.refresh()
@@ -1735,6 +1840,8 @@ class App(QMainWindow):
                     self._graph_editor_window._canvas.set_model(self.state.signal_graph)
                 self._regraph_view()
                 self._refresh_all()
+                self._mark_clean()
+                self._reset_undo()
             except Exception as e:
                 QMessageBox.critical(self, 'Error', f'Failed to load initial state: {e}')
 
@@ -1746,17 +1853,21 @@ class App(QMainWindow):
             options=QFileDialog.DontUseNativeDialog)
         if path:
             self.settings.set_recent_dir('project', path)
-            project_io.save_project(self.state, path)
+            self._mark_clean(project_io.save_project(self.state, path))
+            return True
+        return False
 
     def save_project_current(self):
         """Save to the current project path if known, otherwise prompt."""
         path = getattr(self.state, '_project_path', None)
         if path and os.path.isdir(os.path.dirname(path)):
-            project_io.save_project(self.state, path)
-        else:
-            self.save_project()
+            self._mark_clean(project_io.save_project(self.state, path))
+            return True
+        return self.save_project()
 
-    def load_project(self):
+    def load_project(self, *_args):
+        if not self._confirm_discard('opening another project'):
+            return
         path, _ = QFileDialog.getOpenFileName(
             None, 'Load Project', self.settings.get_recent_dir('project'),
             'JSON files (*.json);;All files (*.*)',
@@ -1778,10 +1889,14 @@ class App(QMainWindow):
                     self._graph_editor_window._canvas.set_model(self.state.signal_graph)
                 self._regraph_view()
                 self._refresh_all()
+                self._mark_clean()
+                self._reset_undo()
             except Exception as e:
                 QMessageBox.critical(self, 'Error', f'Failed to load project: {e}')
 
-    def import_midi(self):
+    def import_midi(self, *_args):
+        if not self._confirm_discard('importing MIDI'):
+            return
         path, _ = QFileDialog.getOpenFileName(
             None, 'Import MIDI', self.settings.get_recent_dir('project'),
             'MIDI files (*.mid *.midi);;All files (*.*)',
@@ -1803,6 +1918,7 @@ class App(QMainWindow):
             self._graph_editor_window._canvas.set_model(self.state.signal_graph)
         self._regraph_view()
         self._refresh_all()
+        self._reset_undo()
         QMessageBox.information(
             self, 'MIDI imported',
             f"Loaded {stats['tracks']} track(s), "
@@ -1812,7 +1928,11 @@ class App(QMainWindow):
         )
 
     def closeEvent(self, event):
-        """Clean up audio engine on window close."""
+        """Offer to save unsaved work, then clean up the audio engine."""
+        if not self._confirm_discard('closing'):
+            event.ignore()
+            return
+        self._auto_save()   # recovery copy regardless of the choice above
         self._stop_playhead_timer()
         if self._midi_router is not None:
             self._midi_router.stop()

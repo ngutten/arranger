@@ -68,11 +68,20 @@ def export_musicxml(state):
     return create_musicxml(state)
 
 
-def render_wav(state, engine=None):
+ENGINE_FALLBACK_WARNING = (
+    "The audio engine could not render this arrangement, so it was exported "
+    "with the plain FluidSynth/basic renderer instead. The file will NOT "
+    "sound like playback: graph synths, effects and expression are missing.")
+
+
+def render_wav(state, engine=None, warnings=None):
     """Render arrangement to WAV bytes.
-    
+
     Tries engine offline rendering first, then fluidsynth, then basic.
-    Returns WAV bytes or None.
+    Returns WAV bytes or None. If an engine was supplied but its render
+    failed, a message is appended to ``warnings`` (when given) — the fallback
+    renderers don't know about the signal graph, so the result differs from
+    what the user hears.
     """
     arr = state.build_arrangement()
     midi = create_midi(arr)
@@ -82,6 +91,8 @@ def render_wav(state, engine=None):
         wav = engine.render_offline_wav()
         if wav:
             return wav
+        if warnings is not None:
+            warnings.append(ENGINE_FALLBACK_WARNING)
 
     # Fluidsynth fallback
     sf2_path = _get_sf2_path(state.sf2)
@@ -94,9 +105,9 @@ def render_wav(state, engine=None):
     return render_basic(arr)
 
 
-def render_mp3(state, engine=None):
+def render_mp3(state, engine=None, warnings=None):
     """Render arrangement to MP3 bytes, or None if ffmpeg unavailable."""
-    wav = render_wav(state, engine)
+    wav = render_wav(state, engine, warnings)
     if wav is None:
         return None
     return wav_to_mp3(wav)
