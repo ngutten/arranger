@@ -209,8 +209,14 @@ def _instrument_nodes_for_track(state, track_id):
     return reachable or [src]
 
 
-def _build_server_schedule(state) -> list[dict]:
-    """Convert AppState to a flat list of server event dicts."""
+def _build_server_schedule(state, only=None) -> list[dict]:
+    """Convert AppState to a flat list of server event dicts.
+
+    only: None for the normal mix, or ('track', id) / ('beat', id) to emit
+    note events for that single track (a stem). Everything else — setup
+    events, master section, automation, the graph — is unchanged, so a stem
+    is exactly that track's contribution through the real signal chain.
+    """
     events = []
 
     # --- Master section setup (terminal "mixer" node) ---
@@ -271,6 +277,8 @@ def _build_server_schedule(state) -> list[dict]:
         # Mute / solo: skip note events for inaudible tracks (export-correct).
         audible = (not getattr(t, 'mute', False)) and \
                   (getattr(t, 'solo', False) or not any_solo)
+        if only is not None:
+            audible = only == ('track', t.id)
         if not audible:
             continue
 
@@ -408,6 +416,8 @@ def _build_server_schedule(state) -> list[dict]:
         # channels, so volume is a per-hit velocity scale rather than CC7.
         bt_audible = (not getattr(bt, 'mute', False)) and \
                      (getattr(bt, 'solo', False) or not any_solo)
+        if only is not None:
+            bt_audible = only == ('beat', bt.id)
         if not bt_audible:
             continue
         bt_vol = getattr(bt, 'volume', 100) / 100.0
@@ -915,6 +925,38 @@ class BindingEngine:
         except Exception as e:
             print(f"[BindingEngine] render decode error: {e}")
             return None
+
+    def render_stems(self, stems, progress=None) -> list:
+        """Render one WAV per stem, all the length of the full mix.
+
+        stems: list of ('track', id) / ('beat', id). Each stem renders that
+        track alone through the real graph (same synths, effects, master
+        section) using a filtered schedule, with duration pinned to the full
+        arrangement so the files line up sample-for-sample. Returns a list of
+        WAV bytes (None for a failed stem). Restores the full schedule after.
+        """
+        import base64
+        self.mark_dirty()                       # graph + tempo + full schedule
+        full = _build_server_schedule(self.state)
+        # Same rule as the engine's Schedule::total_length_ (max event beat).
+        length = max((float(e["beat"]) for e in full), default=0.0)
+        out = []
+        try:
+            for i, stem in enumerate(stems):
+                if progress:
+                    progress(i, len(stems))
+                events = _build_server_schedule(self.state, only=stem)
+                self._send({"cmd": "set_schedule", "events": events})
+                self._send({"cmd": "prerender"})
+                resp = self._send({"cmd": "render", "format": "wav",
+                                   "duration_beats": length})
+                if resp is None or resp.get("status") != "ok":
+                    out.append(None)
+                    continue
+                out.append(base64.b64decode(resp["data"]))
+        finally:
+            self._send({"cmd": "set_schedule", "events": full})
+        return out
 
     def render_arr_wav(self, arr: dict) -> Optional[bytes]:
         """Render an arrangement dict for preview via the server engine.

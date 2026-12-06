@@ -177,7 +177,9 @@ class TopBar(QFrame):
         export_btn.setToolTip('Export the arrangement')
         export_menu = QMenu(export_btn)
         for label, fmt in (('MIDI', 'midi'), ('Audio (WAV)', 'wav'),
-                           ('Audio (MP3)', 'mp3'), ('MusicXML', 'musicxml')):
+                           ('Audio (MP3)', 'mp3'), ('MusicXML', 'musicxml'),
+                           ('Stems (WAV)…', 'stems_wav'),
+                           ('Stems (MP3)…', 'stems_mp3')):
             act = QAction(label, export_menu)
             act.triggered.connect(
                 lambda checked=False, f=fmt: self.app.do_export(f))

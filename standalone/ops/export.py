@@ -113,6 +113,60 @@ def render_mp3(state, engine=None, warnings=None):
     return wav_to_mp3(wav)
 
 
+def stem_list(state):
+    """Tracks that get a stem: currently audible (mute/solo respected) and
+    with at least one placement. [(('track'|'beat', id), name), ...]"""
+    any_solo = (any(t.solo for t in state.tracks) or
+                any(bt.solo for bt in state.beat_tracks))
+    out = []
+    for t in state.tracks:
+        if (not t.mute and (t.solo or not any_solo)
+                and any(p.track_id == t.id for p in state.placements)):
+            out.append((('track', t.id), t.name))
+    for bt in state.beat_tracks:
+        if (not bt.mute and (bt.solo or not any_solo)
+                and any(p.track_id == bt.id for p in state.beat_placements)):
+            out.append((('beat', bt.id), bt.name))
+    return out
+
+
+def _safe_filename(name):
+    import re
+    s = re.sub(r'[^A-Za-z0-9._ -]+', '_', name).strip(' .')
+    return s or 'track'
+
+
+def render_stems(state, engine, out_dir, fmt='wav', progress=None):
+    """Write one file per audible track into ``out_dir`` (NN_name.wav/mp3),
+    all the full arrangement length. Requires the graph engine (stems come
+    from the real signal chain). Returns (written_paths, errors)."""
+    import os
+    if engine is None or not hasattr(engine, 'render_stems'):
+        return [], ['Stem export needs the audio engine (graph) backend.']
+    stems = stem_list(state)
+    if not stems:
+        return [], ['No audible tracks with placements to export.']
+    wavs = engine.render_stems([s for s, _ in stems], progress=progress)
+    written, errors = [], []
+    os.makedirs(out_dir, exist_ok=True)
+    for i, ((_, name), wav) in enumerate(zip(stems, wavs), start=1):
+        if wav is None:
+            errors.append(f'{name}: render failed')
+            continue
+        data, ext = wav, 'wav'
+        if fmt == 'mp3':
+            data = wav_to_mp3(wav)
+            ext = 'mp3'
+            if data is None:
+                errors.append(f'{name}: ffmpeg not available for MP3')
+                continue
+        path = os.path.join(out_dir, f'{i:02d}_{_safe_filename(name)}.{ext}')
+        with open(path, 'wb') as f:
+            f.write(data)
+        written.append(path)
+    return written, errors
+
+
 def render_and_play_async(state, player):
     """Render an arrangement dict and play it in a background thread.
     

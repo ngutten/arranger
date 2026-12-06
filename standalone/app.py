@@ -204,8 +204,39 @@ class App(QMainWindow):
             print(f"[App] autosave failed: {exc}")
 
     def _show_worker_message(self, kind, title, text):
-        (QMessageBox.warning if kind == 'warning' else QMessageBox.critical)(
-            self, title, text)
+        box = {'warning': QMessageBox.warning,
+               'info': QMessageBox.information}.get(kind, QMessageBox.critical)
+        box(self, title, text)
+
+    def _export_stems(self, fmt, start_dir):
+        """One file per audible track, full arrangement length, rendered
+        through the real signal graph (so they line up in another tool)."""
+        out_dir = QFileDialog.getExistingDirectory(
+            None, 'Export stems to folder', start_dir,
+            QFileDialog.ShowDirsOnly | QFileDialog.DontUseNativeDialog)
+        if not out_dir:
+            return
+        self.settings.set_recent_dir('project', out_dir)
+        engine = self.engine
+
+        def work():
+            try:
+                written, errors = export_ops.render_stems(
+                    self.state, engine, out_dir, fmt)
+            except Exception as exc:
+                self._worker_message.emit('critical', 'Stem export failed', str(exc))
+                return
+            if errors and not written:
+                self._worker_message.emit('critical', 'Stem export failed',
+                                          '\n'.join(errors))
+                return
+            msg = f'Wrote {len(written)} stem(s) to {out_dir}.'
+            if errors:
+                msg += '\n\nProblems:\n' + '\n'.join(errors)
+            self._worker_message.emit('warning' if errors else 'info',
+                                      'Stems exported', msg)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _mark_clean(self, text=None):
         """Record the current project as the saved/loaded baseline."""
@@ -630,6 +661,10 @@ class App(QMainWindow):
         exp_wav = QAction("Export &WAV...", self)
         exp_wav.triggered.connect(lambda: self.do_export('wav'))
         file_menu.addAction(exp_wav)
+
+        exp_stems = QAction("Export S&tems (WAV)...", self)
+        exp_stems.triggered.connect(lambda: self.do_export('stems_wav'))
+        file_menu.addAction(exp_stems)
 
         file_menu.addSeparator()
 
@@ -1768,6 +1803,10 @@ class App(QMainWindow):
                 data = export_ops.export_musicxml(self.state)
                 with open(path, 'wb') as f:
                     f.write(data)
+            return
+
+        if fmt in ('stems_wav', 'stems_mp3'):
+            self._export_stems('mp3' if fmt == 'stems_mp3' else 'wav', _proj_dir)
             return
 
         # Get file path BEFORE starting background thread
