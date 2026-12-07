@@ -68,7 +68,60 @@ static PatternData parse_pattern_data(const json& jp) {
 // Graph::from_json
 // ---------------------------------------------------------------------------
 
-std::unique_ptr<Graph> Graph::from_json(const std::string& j_str, std::string& err) {
+static bool is_pattern_type(const std::string& t) {
+    return t == "pattern_source" || t == "beat_pattern_source";
+}
+
+static bool is_control_input(const std::vector<Node::PortDecl>& ports, const std::string& name) {
+    for (auto& p : ports)
+        if (!p.is_output && p.type == PortType::Control && p.name == name) return true;
+    return false;
+}
+
+// The node's JSON minus numeric values of control-INPUT ports: those are
+// applied with set_param after construction, so changing one doesn't require
+// a new instance. Everything else (type, string config, numeric params a
+// plugin reads in configure(), channel_count, pattern data...) does.
+static std::string node_spec(const json& jn, const std::vector<Node::PortDecl>& ports) {
+    json s = jn;
+    if (s.contains("params") && s["params"].is_object()) {
+        json kept = json::object();
+        for (auto& [k, v] : s["params"].items())
+            if (!(v.is_number() && is_control_input(ports, k))) kept[k] = v;
+        if (kept.empty()) s.erase("params");
+        else              s["params"] = std::move(kept);
+    }
+    return s.dump();
+}
+
+// Wiring that a node stores INSIDE itself at activate() (audio/control
+// buffers are graph-owned and re-bound for free): which control inputs are
+// connected, which pattern sources feed it, and a track source's downstream
+// list. An adopted node keeps its old wiring, so it must be unchanged.
+static std::string wiring_sig(const std::string& nid, const std::string& type,
+                              const std::vector<Node::PortDecl>& ports,
+                              const std::vector<Connection>& conns,
+                              const std::unordered_map<std::string, std::string>& types) {
+    std::vector<std::string> parts;
+    for (auto& c : conns) {
+        if (c.to_node == nid) {
+            if (is_control_input(ports, c.to_port)) parts.push_back("c:" + c.to_port);
+            auto t = types.find(c.from_node);
+            if (t != types.end() && is_pattern_type(t->second))
+                parts.push_back("p:" + c.to_port + "<" + c.from_node + "." + c.from_port);
+        }
+        if (c.from_node == nid && type == "track_source")
+            parts.push_back("d:" + c.to_node);
+    }
+    std::sort(parts.begin(), parts.end());
+    parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
+    std::string out;
+    for (auto& p : parts) { out += p; out += '\n'; }
+    return out;
+}
+
+std::unique_ptr<Graph> Graph::from_json(const std::string& j_str, std::string& err,
+                                        const Graph* prev) {
     json j;
     try { j = json::parse(j_str); }
     catch (const std::exception& e) {
@@ -78,25 +131,119 @@ std::unique_ptr<Graph> Graph::from_json(const std::string& j_str, std::string& e
 
     auto g = std::make_unique<Graph>();
 
-    for (auto& jn : j.value("nodes", json::array())) {
+    for (auto& jc : j.value("connections", json::array())) {
+        g->connections_.push_back({
+            jc.value("from_node", ""),
+            jc.value("from_port", ""),
+            jc.value("to_node",   ""),
+            jc.value("to_port",   ""),
+        });
+    }
+
+    const json jnodes = j.value("nodes", json::array());
+    const size_t n_nodes = jnodes.size();
+    std::unordered_map<std::string, std::string> types;     // id -> type
+    std::unordered_map<std::string, size_t>      new_index; // id -> jnodes index
+    for (size_t i = 0; i < n_nodes; ++i) {
+        types[jnodes[i].value("id", "")] = jnodes[i].value("type", "sine");
+        new_index[jnodes[i].value("id", "")] = i;
+    }
+
+    // ---- Adoption: which nodes can reuse the live instance from `prev`? ----
+    std::vector<int> adopt(n_nodes, -1);   // index into prev->nodes_, or -1
+    if (prev) {
+        for (size_t i = 0; i < n_nodes; ++i) {
+            const auto& jn  = jnodes[i];
+            const std::string nid  = jn.value("id", "");
+            const std::string type = jn.value("type", "sine");
+            auto it = prev->node_index_.find(nid);
+            if (it == prev->node_index_.end()) continue;
+            const NodeEntry& pe = prev->nodes_[it->second];
+            if (pe.type != type) continue;
+            if (pe.spec != node_spec(jn, pe.ports)) continue;
+            if (pe.wiring != wiring_sig(nid, type, pe.ports, g->connections_, types)) continue;
+            adopt[i] = it->second;
+        }
+        // A track source holds raw pointers to its downstream nodes and an
+        // adapter holds pointers into upstream pattern sources: if one of
+        // those is rebuilt, the holder must be too. Propagate to a fixpoint.
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (auto& c : g->connections_) {
+                auto fi = new_index.find(c.from_node);
+                auto ti = new_index.find(c.to_node);
+                if (fi == new_index.end() || ti == new_index.end()) continue;
+                const std::string& ftype = types[c.from_node];
+                if (ftype == "track_source" && adopt[fi->second] >= 0 && adopt[ti->second] < 0) {
+                    adopt[fi->second] = -1; changed = true;
+                }
+                if (is_pattern_type(ftype) && adopt[ti->second] >= 0 && adopt[fi->second] < 0) {
+                    adopt[ti->second] = -1; changed = true;
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < n_nodes; ++i) {
+        const auto& jn = jnodes[i];
         const std::string type = jn.value("type", "sine");
         const std::string nid  = jn.value("id",   "");
         const auto t_build = std::chrono::steady_clock::now();
 
+        // Numeric params (initial values / configure() for plugins).
+        std::unordered_map<std::string, float> num_params;
+        if (jn.contains("params") && jn["params"].is_object())
+            for (auto& [k, v] : jn["params"].items())
+                if (v.is_number()) num_params[k] = v.get<float>();
+
+        // -------------------------------------------------------------------
+        // Adopted: share the live instance; touch nothing on it.
+        // -------------------------------------------------------------------
+        if (adopt[i] >= 0) {
+            const NodeEntry& pe = prev->nodes_[adopt[i]];
+            NodeEntry entry;
+            entry.node        = pe.node;
+            entry.ports       = pe.ports;
+            entry.init_params = num_params;
+            entry.type        = type;
+            entry.spec        = pe.spec;
+            entry.wiring      = pe.wiring;
+            entry.adopted     = true;
+            // Control values the payload changed since the previous graph.
+            // (Unchanged ones are left alone: the live value may come from
+            // automation or a set_param the payload already agrees with.)
+            for (auto& p : pe.ports) {
+                if (p.is_output || p.type != PortType::Control) continue;
+                auto now_it = num_params.find(p.name);
+                auto was_it = pe.init_params.find(p.name);
+                if (now_it != num_params.end()) {
+                    if (was_it == pe.init_params.end() || was_it->second != now_it->second)
+                        g->adopted_updates_.push_back({nid, p.name, now_it->second});
+                } else if (was_it != pe.init_params.end()) {
+                    g->adopted_updates_.push_back({nid, p.name, p.default_value});
+                }
+            }
+            g->node_index_[nid] = static_cast<int>(g->nodes_.size());
+            g->nodes_.push_back(std::move(entry));
+            g->timings_.push_back({nid, type, 0.0, 0.0, true});
+            ++g->adopted_count_;
+            continue;
+        }
+
         // -------------------------------------------------------------------
         // pattern_source / beat_pattern_source — no plugin, just holds data
         // -------------------------------------------------------------------
-        if (type == "pattern_source" || type == "beat_pattern_source") {
+        if (is_pattern_type(type)) {
             if (!jn.contains("pattern")) {
                 err = "Node '" + nid + "' of type '" + type + "' missing 'pattern' field";
                 return nullptr;
             }
             PatternData pd = parse_pattern_data(jn["pattern"]);
-            auto node = std::make_unique<PatternSourceNode>(nid, std::move(pd));
-
             NodeEntry entry;
-            entry.node  = std::move(node);
+            entry.node  = std::make_shared<PatternSourceNode>(nid, std::move(pd));
             entry.ports = entry.node->declare_ports();
+            entry.type  = type;
 
             g->node_index_[nid] = static_cast<int>(g->nodes_.size());
             g->nodes_.push_back(std::move(entry));
@@ -105,7 +252,7 @@ std::unique_ptr<Graph> Graph::from_json(const std::string& j_str, std::string& e
         }
 
         // -------------------------------------------------------------------
-        // All other node types (existing path, unchanged)
+        // All other node types
         // -------------------------------------------------------------------
         NodeDesc desc;
         desc.id          = nid;
@@ -116,15 +263,12 @@ std::unique_ptr<Graph> Graph::from_json(const std::string& j_str, std::string& e
         desc.pitch_lo    = jn.value("pitch_lo", 0);
         desc.pitch_hi    = jn.value("pitch_hi", 127);
         desc.gate_mode   = jn.value("gate_mode", 0);
+        desc.params      = num_params;
 
         std::unordered_map<std::string, std::string> string_params;
-        if (jn.contains("params")) {
-            for (auto& [k, v] : jn["params"].items()) {
-                if (v.is_number())
-                    desc.params[k] = v.get<float>();
-                else if (v.is_string())
-                    string_params[k] = v.get<std::string>();
-            }
+        if (jn.contains("params") && jn["params"].is_object()) {
+            for (auto& [k, v] : jn["params"].items())
+                if (v.is_string()) string_params[k] = v.get<std::string>();
         }
         if (!desc.sf2_path.empty())    string_params.emplace("sf2_path",    desc.sf2_path);
         if (!desc.sample_path.empty()) string_params.emplace("sample_path", desc.sample_path);
@@ -145,19 +289,19 @@ std::unique_ptr<Graph> Graph::from_json(const std::string& j_str, std::string& e
         entry.node        = std::move(node);
         entry.ports       = entry.node->declare_ports();
         entry.init_params = desc.params;
+        entry.type        = type;
 
         g->node_index_[desc.id] = static_cast<int>(g->nodes_.size());
         g->nodes_.push_back(std::move(entry));
         g->timings_.push_back({desc.id, type, ms_since(t_build), 0.0});
     }
 
-    for (auto& jc : j.value("connections", json::array())) {
-        g->connections_.push_back({
-            jc.value("from_node", ""),
-            jc.value("from_port", ""),
-            jc.value("to_node",   ""),
-            jc.value("to_port",   ""),
-        });
+    // Record spec + wiring so the NEXT build can decide adoption.
+    for (size_t i = 0; i < g->nodes_.size(); ++i) {
+        auto& e = g->nodes_[i];
+        if (e.adopted) continue;   // copied from prev (identical by construction)
+        e.spec   = node_spec(jnodes[i], e.ports);
+        e.wiring = wiring_sig(e.node->id, e.type, e.ports, g->connections_, types);
     }
 
     return g;
@@ -186,10 +330,15 @@ bool Graph::activate(float sample_rate, int max_block_size) {
 
     assign_buffers();
 
+    // Everything below mutates nodes. Adopted nodes are skipped throughout:
+    // they may be running on the audio thread right now (via the previous
+    // graph), and their wiring is unchanged by construction (see wiring_sig).
+
     // Notify plugin adapters which control ports have live upstream connections.
     for (auto& c : connections_) {
         auto ni = node_index_.find(c.to_node);
         if (ni == node_index_.end()) continue;
+        if (nodes_[ni->second].adopted) continue;
         auto* adapter = dynamic_cast<PluginAdapterNode*>(nodes_[ni->second].node.get());
         if (adapter) adapter->set_control_connected(c.to_port, true);
     }
@@ -199,6 +348,7 @@ bool Graph::activate(float sample_rate, int max_block_size) {
 
     for (size_t i = 0; i < nodes_.size(); ++i) {
         auto& entry = nodes_[i];
+        if (entry.adopted) continue;
         const auto t_act = std::chrono::steady_clock::now();
         entry.node->activate(sample_rate, max_block_size);
         for (auto& [k, v] : entry.init_params)
@@ -208,6 +358,7 @@ bool Graph::activate(float sample_rate, int max_block_size) {
 
     // Wire downstream processor nodes into each TrackSourceNode.
     for (auto& entry : nodes_) {
+        if (entry.adopted) continue;
         auto* src = dynamic_cast<TrackSourceNode*>(entry.node.get());
         if (!src) continue;
 
@@ -229,7 +380,10 @@ bool Graph::activate(float sample_rate, int max_block_size) {
 }
 
 void Graph::deactivate() {
-    for (auto& entry : nodes_) entry.node->deactivate();
+    // A node shared with another graph (adopted by its successor) stays live.
+    // Graph lifetimes are managed on the main thread, so use_count is stable.
+    for (auto& entry : nodes_)
+        if (entry.node.use_count() == 1) entry.node->deactivate();
     activated_ = false;
 }
 
@@ -252,6 +406,7 @@ void Graph::wire_pattern_ports() {
 
         auto dst_it = node_index_.find(c.to_node);
         if (dst_it == node_index_.end()) continue;
+        if (nodes_[dst_it->second].adopted) continue;
         auto* adapter = dynamic_cast<PluginAdapterNode*>(nodes_[dst_it->second].node.get());
         if (!adapter) continue;
 

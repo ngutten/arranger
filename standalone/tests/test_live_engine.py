@@ -7,9 +7,9 @@ PortAudio callback. The `pump` / `driver_start` protocol commands run that
 same process_block headlessly, and `engine_stats` reports what it did
 (blocks, hot graph swaps, node instances created/destroyed, timings).
 
-These are the harness for design_docs/graph-live-editing.md (P0). The
-structural-edit test is xfail(strict) until P2 (node adoption) lands: when
-it starts passing, strict mode turns it red so the marker gets removed.
+These are the harness for design_docs/graph-live-editing.md (P0), and the
+acceptance tests for P2: set_graph adopts unchanged node instances, so a
+structural edit during playback doesn't cut held notes.
 """
 import array
 import base64
@@ -53,11 +53,14 @@ def _server():
     return AudioServer(cfg)
 
 
-def _graph(extra_fx=False):
-    """track_source -> wind synth [-> reverb] -> mixer (the app's real shape)."""
+def _graph(extra_fx=False, synth_type="builtin.wind_instrument", synth_params=None):
+    """track_source -> synth [-> reverb] -> mixer (the app's real shape)."""
+    synth = {"id": "synth", "type": synth_type}
+    if synth_params:
+        synth["params"] = synth_params
     nodes = [
         {"id": "track_t1", "type": "track_source"},
-        {"id": "synth", "type": "builtin.wind_instrument"},
+        synth,
         {"id": "mixer", "type": "mixer", "channel_count": 1},
     ]
     conns = [{"from_node": "track_t1", "from_port": "events_out",
@@ -121,8 +124,6 @@ def test_driver_thread_and_capture():
     assert _send(s, {"cmd": "get_position"})["beat"] > 0.3
 
 
-@pytest.mark.xfail(strict=True, reason="P2: set_graph rebuilds every node, "
-                   "so adding an effect cuts the held note")
 def test_structural_edit_keeps_sustained_voice():
     """Adding a reverb while a note sustains must not restart the synth."""
     s = _server()
@@ -140,3 +141,28 @@ def test_structural_edit_keeps_sustained_voice():
     assert st["nodes_created"] - created_before == 1, st["last_set_graph"]
     tail = _rms(before[len(before) // 2:])
     assert _rms(after[len(after) // 2:]) > 0.3 * tail, "held note was cut by the rebuild"
+
+
+def test_adoption_rules():
+    """Payload value changes reach adopted nodes; real changes still rebuild."""
+    s = _server()
+    _send(s, _graph(synth_params={"gain": 1.0}))
+    _sustained_note(s)
+    _send(s, {"cmd": "play"})
+    loud = _pcm(_send(s, {"cmd": "pump", "blocks": 40}))
+    assert _rms(loud[len(loud) // 2:]) > 1e-3
+
+    # Only a control-port value changed: nothing rebuilt, but the new value
+    # is applied to the live instance.
+    _send(s, _graph(synth_params={"gain": 0.0}))
+    last = _stats(s)["last_set_graph"]
+    assert (last["nodes_adopted"], last["nodes_created"]) == (3, 0), last
+    quiet = _pcm(_send(s, {"cmd": "pump", "blocks": 40}))
+    assert _rms(quiet[len(quiet) // 2:]) < 1e-5, "gain=0 from the payload was not applied"
+
+    # Different instrument: the synth is rebuilt, and so is the track source
+    # (it holds a pointer to the synth); the mixer is still adopted.
+    _send(s, _graph(synth_type="builtin.subtractive_synth"))
+    last = _stats(s)["last_set_graph"]
+    rebuilt = sorted(n["id"] for n in last["nodes"] if not n["adopted"])
+    assert rebuilt == ["synth", "track_t1"], last["nodes"]

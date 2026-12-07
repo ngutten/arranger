@@ -108,14 +108,13 @@ int main(int argc, char** argv) {
     cfg.sample_rate  = 48000.0f;
     cfg.block_size   = 256;
     AudioEngine eng(cfg);
+    g_main_thread = std::this_thread::get_id();   // before the driver thread exists
 
     assert(eng.set_graph(make_graph(false)).empty());
     assert(eng.set_schedule(make_schedule(0)).empty());
     eng.set_loop(0.0, 4.0);
     assert(eng.start_driver(/*realtime=*/false, /*capture=*/false).empty());
     eng.play();
-
-    g_main_thread = std::this_thread::get_id();
 
     // Quiet phase: steady playback, no main-thread traffic. Anything counted
     // here is per-block allocation inside process_block itself.

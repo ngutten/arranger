@@ -198,13 +198,22 @@ std::string AudioEngine::set_graph(const std::string& graph_json) {
 
     const auto t0 = clk::now();
     std::string err;
-    auto g = Graph::from_json(graph_json, err);
+    // owned_graph_ is only replaced on this (main) thread under graph_mutex_,
+    // and set_graph is not re-entrant, so reading it here is safe. Nodes that
+    // are unchanged get adopted from it instead of rebuilt (P2).
+    auto g = Graph::from_json(graph_json, err, owned_graph_.get());
     if (!g) return err;
     const auto t_built = clk::now();
 
     if (!g->activate(cfg_.sample_rate, cfg_.block_size))
         return "Graph activation failed";
     const auto t_active = clk::now();
+
+    // Adopted nodes are live on the audio thread: their changed control
+    // values go through the command queue, never a direct set_param here.
+    // (Drained against whichever graph is active; both hold the same node.)
+    for (const auto& u : g->adopted_param_updates())
+        send_param_cmd(u.node_id, u.param, u.value);
 
     // Extract BPM from graph JSON if present
     try {
@@ -262,7 +271,7 @@ std::string AudioEngine::set_graph(const std::string& graph_json) {
         json nodes = json::array();
         const Graph::NodeTiming* slowest = nullptr;
         for (const auto& t : owned_graph_->node_timings()) {
-            nodes.push_back({{"id", t.id}, {"type", t.type},
+            nodes.push_back({{"id", t.id}, {"type", t.type}, {"adopted", t.adopted},
                              {"build_ms", t.build_ms}, {"activate_ms", t.activate_ms}});
             if (!slowest || t.build_ms + t.activate_ms > slowest->build_ms + slowest->activate_ms)
                 slowest = &t;
@@ -272,6 +281,8 @@ std::string AudioEngine::set_graph(const std::string& graph_json) {
             {"activate_ms",   ms(t_built, t_active)},
             {"swap_wait_ms",  ms(t_swap, t_waited)},
             {"total_ms",      ms(t0, clk::now())},
+            {"nodes_adopted",   owned_graph_->adopted_count()},
+            {"params_queued",   owned_graph_->adopted_param_updates().size()},
             {"nodes_created",   created},
             {"nodes_destroyed", destroyed},
             {"while_playing", playing},
@@ -280,10 +291,11 @@ std::string AudioEngine::set_graph(const std::string& graph_json) {
         last_set_graph_json_ = rec.dump();
         if (debug_log_) {
             fprintf(stderr,
-                "[ENGDBG] set_graph #%llu: %zu nodes, created %llu destroyed %llu, "
+                "[ENGDBG] set_graph #%llu: %zu nodes, adopted %d, created %llu destroyed %llu, "
                 "build %.1f ms + activate %.1f ms + swap-wait %.1f ms%s%s%s%s\n",
                 (unsigned long long)st_set_graph_calls_.load(std::memory_order_relaxed),
                 owned_graph_->node_timings().size(),
+                owned_graph_->adopted_count(),
                 (unsigned long long)created, (unsigned long long)destroyed,
                 ms(t0, t_built), ms(t_built, t_active), ms(t_swap, t_waited),
                 playing ? " WHILE PLAYING" : "",

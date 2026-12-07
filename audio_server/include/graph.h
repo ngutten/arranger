@@ -204,9 +204,20 @@ public:
     Graph()  = default;
     ~Graph();
 
+    // Build a graph from JSON. With `prev` (the currently published graph),
+    // nodes whose spec and node-held wiring are unchanged are ADOPTED: the new
+    // graph shares the live instance instead of constructing a new one, so
+    // voices, tails and loaded models survive a structural edit.
+    //
+    // Adopted nodes may be running on the audio thread (via prev) while this
+    // graph is built, so from_json/activate never call anything on them
+    // except const declare_ports(). Their control values are instead listed
+    // in adopted_param_updates() for the caller to apply on the audio thread.
+    // Only call with `prev` from the thread that owns graph publication.
     static std::unique_ptr<Graph> from_json(
         const std::string& json,
-        std::string& error_out
+        std::string& error_out,
+        const Graph* prev = nullptr
     );
 
     bool activate(float sample_rate, int max_block_size);
@@ -232,18 +243,33 @@ public:
         std::string type;
         double build_ms    = 0.0;
         double activate_ms = 0.0;
+        bool   adopted     = false;   // reused from the previous graph
     };
     const std::vector<NodeTiming>& node_timings() const { return timings_; }
 
+    // Control-port values for adopted nodes (fresh-build semantics: payload
+    // value, else the port default). Apply via the audio-thread command queue.
+    struct ParamUpdate { std::string node_id, param; float value; };
+    const std::vector<ParamUpdate>& adopted_param_updates() const { return adopted_updates_; }
+    int adopted_count() const { return adopted_count_; }
+
 private:
     std::vector<NodeTiming>                       timings_;   // parallel to nodes_
+    std::vector<ParamUpdate>                      adopted_updates_;
+    int                                           adopted_count_ = 0;
 
     struct NodeEntry {
-        std::unique_ptr<Node>        node;
+        // Shared: an adopted node is owned by both the retiring and the new
+        // graph until the old one is freed (main thread only).
+        std::shared_ptr<Node>        node;
         std::vector<Node::PortDecl>  ports;
         std::vector<int>             input_buf_indices;
         std::vector<int>             output_buf_indices;
         std::unordered_map<std::string, float> init_params;
+        std::string                  type;
+        std::string                  spec;     // node JSON minus control-port values
+        std::string                  wiring;   // node-held wiring signature
+        bool                         adopted = false;
     };
 
     std::vector<NodeEntry>                        nodes_;
