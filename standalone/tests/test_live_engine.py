@@ -166,3 +166,22 @@ def test_adoption_rules():
     last = _stats(s)["last_set_graph"]
     rebuilt = sorted(n["id"] for n in last["nodes"] if not n["adopted"])
     assert rebuilt == ["synth", "track_t1"], last["nodes"]
+
+
+def test_render_sees_schedule_sent_while_callback_live():
+    """Export right after an edit, with the callback running (the app keeps its
+    stream open): render must use the NEW schedule. The audio thread now owns
+    schedule installation while a callback is live; render_offline parks the
+    callback and installs any still-pending schedule itself."""
+    s = _server()
+    _send(s, _graph())
+    _send(s, {"cmd": "driver_start", "realtime": True})
+    try:
+        for beats in (4.0, 8.0, 2.0):
+            _sustained_note(s, beats=beats)
+            r = _send(s, {"cmd": "render", "format": "raw_f32"})
+            expect = int((beats * 0.5 + 1.0) * SR)     # 120 bpm + 1 s tail
+            assert abs(r["frames"] - expect) <= BLOCK, (beats, r["frames"], expect)
+        assert _stats(s)["driver"]["running"], "render must resume the callback"
+    finally:
+        _send(s, {"cmd": "driver_stop"})

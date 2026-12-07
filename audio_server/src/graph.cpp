@@ -330,6 +330,20 @@ bool Graph::activate(float sample_rate, int max_block_size) {
 
     assign_buffers();
 
+    // Resolve eval order to indices and size each node's port-buffer views
+    // once, so process() does no lookups or allocations per block.
+    eval_idx_.clear();
+    for (auto& nid : eval_order_) {
+        auto it = node_index_.find(nid);
+        if (it != node_index_.end()) eval_idx_.push_back(it->second);
+    }
+    for (auto& entry : nodes_) {
+        size_t n_in = 0, n_out = 0;
+        for (auto& p : entry.ports) (p.is_output ? n_out : n_in)++;
+        entry.in_pb.assign(n_in, PortBuffer{});
+        entry.out_pb.assign(n_out, PortBuffer{});
+    }
+
     // Everything below mutates nodes. Adopted nodes are skipped throughout:
     // they may be running on the audio thread right now (via the previous
     // graph), and their wiring is unchanged by construction (see wiring_sig).
@@ -536,34 +550,33 @@ void Graph::process(const ProcessContext& ctx) {
 
     std::memset(pool_.get(0), 0, ctx.block_size * sizeof(float));
 
-    for (auto& node_id : eval_order_) {
-        auto ni = node_index_.find(node_id);
-        if (ni == node_index_.end()) continue;
-        auto& entry = nodes_[ni->second];
-
-        std::vector<PortBuffer> inputs, outputs;
+    for (int ei : eval_idx_) {
+        auto& entry = nodes_[ei];
+        const std::string& node_id = entry.node->id;
+        auto& inputs  = entry.in_pb;
+        auto& outputs = entry.out_pb;
 
         int in_i = 0, out_i = 0;
         for (auto& p : entry.ports) {
             PortBuffer pb;
             pb.type = p.type;
             if (p.is_output) {
-                int buf_idx = entry.output_buf_indices[out_i++];
+                int buf_idx = entry.output_buf_indices[out_i];
                 pb.audio = pool_.get(buf_idx);
                 if (p.type == PortType::Control) {
                     pb.control = 0.0f;
                     pb.control_buf = pool_.get(buf_idx);
                     pb.control_per_sample = false;
                 }
-                outputs.push_back(pb);
+                outputs[out_i++] = pb;
             } else {
-                int buf_idx = entry.input_buf_indices[in_i++];
+                int buf_idx = entry.input_buf_indices[in_i];
                 pb.audio = pool_.get(buf_idx);
                 if (p.type == PortType::Control) {
                     pb.control = pool_.get(buf_idx)[0];
                     pb.control_buf = pool_.get(buf_idx);
                 }
-                inputs.push_back(pb);
+                inputs[in_i++] = pb;
             }
         }
 

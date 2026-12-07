@@ -183,7 +183,7 @@ public:
     void seek(double beat);
     void set_loop(double start, double end);   // call with (0,0) to disable
     void disable_loop();
-    void set_bpm(float bpm) { bpm_ = bpm; }
+    void set_bpm(float bpm) { bpm_.store(bpm, std::memory_order_relaxed); }
     void set_tempo_map(TempoMap map);
     float current_bpm() const;
 
@@ -254,7 +254,7 @@ public:
     float sample_rate() const { return cfg_.sample_rate; }
     int   block_size()  const { return cfg_.block_size;  }
 
-    float bpm() const { return bpm_; }
+    float bpm() const { return bpm_.load(std::memory_order_relaxed); }
 
 private:
     AudioEngineConfig cfg_;
@@ -285,24 +285,54 @@ private:
     std::atomic<double> current_beat_ { 0.0 };
     std::atomic<bool>   playing_      { false };
 
-    // Loop state (written by main, read by audio — via command queue)
+    // Loop range: written by the main thread, read by the audio thread through
+    // a seqlock (no allocation, no lock on the audio side). The reader copies
+    // into active_loop_ only when it gets a consistent snapshot of a newer seq.
     struct LoopState { double start = 0; double end = 0; bool enabled = false; };
-    std::atomic<LoopState*>  pending_loop_ { nullptr };
-    LoopState                active_loop_;  // audio-thread-only value copy
+    std::atomic<uint32_t>    loop_seq_      { 0 };      // odd while being written
+    std::atomic<double>      loop_start_    { 0.0 };
+    std::atomic<double>      loop_end_      { 0.0 };
+    std::atomic<bool>        loop_enabled_  { false };
+    std::mutex               loop_write_mutex_;
+    uint32_t                 loop_seen_seq_ = 0;        // audio thread only
+    LoopState                active_loop_;              // audio thread only
+    void publish_loop(double start, double end, bool enabled);
+    void poll_loop();                                   // audio thread
 
-    // Simple command queue (same pattern as Python engine)
+    // Command queue: single-consumer ring (the callback, or the main thread
+    // when no callback is live). Producers serialize on cmd_mutex_ and write
+    // into preallocated slots; the consumer never locks and never frees.
     enum class Cmd { Play, Stop, Seek, AllNotesOff, SetParam };
     struct CmdEntry {
-        Cmd         cmd;
+        Cmd         cmd = Cmd::Play;
         double      arg = 0.0;
         std::string node_id;
         std::string param;
         float       value = 0.0f;
     };
-    std::vector<CmdEntry>    cmd_queue_;
-    std::mutex               cmd_mutex_;
+    static constexpr size_t  CMD_RING = 4096;
+    std::vector<CmdEntry>    cmd_ring_;                 // CMD_RING slots
+    std::atomic<size_t>      cmd_head_ { 0 };           // next slot to write
+    std::atomic<size_t>      cmd_tail_ { 0 };           // next slot to read
+    std::mutex               cmd_mutex_;                // producers only
+    void push_cmd(Cmd c, double arg, const std::string* node_id,
+                  const std::string* param, float value);
+    void apply_cmd(const CmdEntry& ce);                 // consumer side
+    size_t drain_cmds();                                // consumer side
 
-    float bpm_ = 120.0f;  // set from graph JSON or set_bpm(); read by callback + render
+    // Schedules replaced by the audio thread are handed here and freed on the
+    // main thread (drain_retired), never deleted inside the callback.
+    static constexpr size_t  RETIRE_SLOTS = 64;
+    std::atomic<Schedule*>   retired_sched_[RETIRE_SLOTS] {};
+    void retire_schedule(Schedule* s);                  // audio thread
+    void drain_retired();                               // main thread
+    // check_pending from the main thread: only legal when no callback is live.
+    void adopt_pending_schedule_main();
+
+    std::vector<Dispatcher::ActiveNote> orphans_;      // audio-thread scratch
+
+    // Set from graph JSON or set_bpm(); read by the callback + render.
+    std::atomic<float> bpm_ { 120.0f };
     // Piecewise-constant tempo automation; empty = use bpm_.
     // Published like the graph: the main thread builds a new map, swaps the
     // atomic pointer, waits for the audio thread to finish a block

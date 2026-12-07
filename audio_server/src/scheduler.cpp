@@ -78,7 +78,29 @@ std::unique_ptr<Schedule> Schedule::from_json(const std::string& j_str, std::str
             return priority(a.type) < priority(b.type);
         });
 
+    sched->index_setup_events();
     return sched;
+}
+
+static bool is_setup_type(EventType t) {
+    return t == EventType::Program || t == EventType::Volume ||
+           t == EventType::Pan     || t == EventType::Bend;
+}
+
+void Schedule::index_setup_events() {
+    setup_idx_.clear();
+    setup_next_.clear();
+    std::map<std::tuple<std::string, uint8_t, EventType>, size_t> last_pos;
+    for (size_t i = 0; i < events_.size(); ++i) {
+        const auto& e = events_[i];
+        if (!is_setup_type(e.type)) continue;
+        auto key = std::make_tuple(e.node_id, e.channel, e.type);
+        auto it = last_pos.find(key);
+        if (it != last_pos.end()) setup_next_[it->second] = static_cast<int32_t>(setup_idx_.size());
+        last_pos[key] = setup_idx_.size();
+        setup_idx_.push_back(static_cast<uint32_t>(i));
+        setup_next_.push_back(-1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -121,15 +143,26 @@ Schedule* Dispatcher::swap_schedule(Schedule* next) {
     return old;
 }
 
-bool Dispatcher::check_pending() {
+Dispatcher::Dispatcher() {
+    // Sized so the audio thread never grows these in practice.
+    active_.reserve(1024);
+    survivors_.reserve(1024);
+}
+
+Dispatcher::~Dispatcher() {
+    delete pending_.exchange(nullptr, std::memory_order_acq_rel);
+    delete current_;
+}
+
+bool Dispatcher::check_pending(Schedule*& retired) {
+    retired = nullptr;
     Schedule* pending = pending_.exchange(nullptr, std::memory_order_acq_rel);
     if (!pending) return false;
 
-    Schedule* old = current_;
+    retired  = current_;
     current_ = pending;
     idx_     = 0;
     reindex(0.0);  // reindex from current beat (seek will have been sent separately)
-    delete old;
     return true;
 }
 
@@ -204,8 +237,7 @@ void Dispatcher::collect_orphaned_notes(double beat, std::vector<ActiveNote>& ou
     if (!current_) { return; }
     const auto& evts = current_->events();
 
-    std::vector<ActiveNote> survivors;
-    survivors.reserve(active_.size());
+    survivors_.clear();   // capacity kept: no allocation on the audio thread
     for (const auto& an : active_) {
         // Will the new schedule release this note?  Look for a future NoteOff
         // (effective beat >= playhead) matching node/channel/pitch.  Past
@@ -222,10 +254,10 @@ void Dispatcher::collect_orphaned_notes(double beat, std::vector<ActiveNote>& ou
                 break;
             }
         }
-        if (releasable) survivors.push_back(an);
+        if (releasable) survivors_.push_back(an);
         else            out.push_back(an);
     }
-    active_.swap(survivors);
+    active_.swap(survivors_);
 }
 
 double Dispatcher::arrangement_length() const {
@@ -268,6 +300,45 @@ void Dispatcher::apply_setup_events(const std::vector<SchedEvent>& events, Graph
         }
     }
     
+    skip_setup_at(current_beat);
+}
+
+static void apply_setup_event(Node* node, const SchedEvent& e) {
+    switch (e.type) {
+        case EventType::Program:
+            node->program_change(e.channel, e.velocity /*bank*/, e.pitch /*prog*/);
+            break;
+        case EventType::Volume:
+            node->channel_volume(e.channel, e.pitch);
+            break;
+        case EventType::Pan:
+            node->channel_pan(e.channel, e.pitch);
+            break;
+        case EventType::Bend:
+            node->pitch_bend(e.channel, e.pitch | (e.velocity << 7));
+            break;
+        default:
+            break;
+    }
+}
+
+void Dispatcher::restore_setup(Graph* graph, double current_beat) {
+    if (!graph || !current_) return;
+    const auto& evts = current_->events();
+    const auto& idx  = current_->setup_indices();
+    const auto& next = current_->setup_next_same();
+    for (size_t k = 0; k < idx.size(); ++k) {
+        const SchedEvent& e = evts[idx[k]];
+        if (e.beat > current_beat) break;           // setup events are in beat order
+        // Superseded by a later event for the same (node, channel, type)
+        // that is also at/before the playhead? Then skip this one.
+        if (next[k] >= 0 && evts[idx[next[k]]].beat <= current_beat) continue;
+        if (Node* node = graph->find_node(e.node_id)) apply_setup_event(node, e);
+    }
+    skip_setup_at(current_beat);
+}
+
+void Dispatcher::skip_setup_at(double current_beat) {
     // After applying setup events, advance the dispatcher index past all setup
     // events at the current beat position so dispatch() doesn't re-fire them.
     // This is critical when starting playback from beat 0 where setup events live.

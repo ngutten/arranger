@@ -63,13 +63,13 @@ static void test_orphaned_notes_on_swap() {
     {
         Dispatcher d;
         d.swap_schedule(Schedule::from_json(held.dump(), err).release());
-        d.check_pending();
+        { Schedule* r_ = nullptr; d.check_pending(r_); delete r_; }
         // Need a graph to dispatch note_on; reuse the shared test graph.
         auto g = Graph::from_json(make_test_graph().dump(), err);
         g->activate(44100.0f, 512);
         d.dispatch(0.0, 1.0, g.get());            // fires note_on, note becomes active
         d.swap_schedule(Schedule::from_json(held.dump(), err).release());
-        d.check_pending();                         // re-apply an equivalent schedule
+        { Schedule* r_ = nullptr; d.check_pending(r_); delete r_; }                         // re-apply an equivalent schedule
         orphans.clear();
         d.collect_orphaned_notes(1.0, orphans);
         assert(orphans.empty());
@@ -82,13 +82,13 @@ static void test_orphaned_notes_on_swap() {
     {
         Dispatcher d;
         d.swap_schedule(Schedule::from_json(held.dump(), err).release());
-        d.check_pending();
+        { Schedule* r_ = nullptr; d.check_pending(r_); delete r_; }
         auto g = Graph::from_json(make_test_graph().dump(), err);
         g->activate(44100.0f, 512);
         d.dispatch(0.0, 1.0, g.get());            // fires note_on, note becomes active
         json muted = {{"events", json::array()}}; // muted track contributes nothing
         d.swap_schedule(Schedule::from_json(muted.dump(), err).release());
-        d.check_pending();
+        { Schedule* r_ = nullptr; d.check_pending(r_); delete r_; }
         orphans.clear();
         d.collect_orphaned_notes(1.0, orphans);
         assert(orphans.size() == 1);
@@ -113,12 +113,12 @@ static void test_orphaned_notes_on_swap() {
         }}};
         Dispatcher d;
         d.swap_schedule(Schedule::from_json(held.dump(), err).release());
-        d.check_pending();
+        { Schedule* r_ = nullptr; d.check_pending(r_); delete r_; }
         auto g = Graph::from_json(make_test_graph().dump(), err);
         g->activate(44100.0f, 512);
         d.dispatch(0.0, 1.0, g.get());
         d.swap_schedule(Schedule::from_json(past_off.dump(), err).release());
-        d.check_pending();
+        { Schedule* r_ = nullptr; d.check_pending(r_); delete r_; }
         orphans.clear();
         d.collect_orphaned_notes(5.0, orphans);   // playhead past the only note_off
         assert(orphans.size() == 1);
@@ -221,7 +221,7 @@ int main() {
     // --- Dispatcher: trigger note_on ---
     Dispatcher disp;
     disp.swap_schedule(sched.release());
-    disp.check_pending();
+    { Schedule* r_ = nullptr; disp.check_pending(r_); delete r_; }
 
     // Dispatch beat 0..0.01 (a few samples worth at 120bpm)
     disp.dispatch(0.0, 0.01, graph.get());

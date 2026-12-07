@@ -62,12 +62,23 @@ public:
     double total_length_beats() const { return total_length_; }
 
     // Extract all setup-type events (program, volume, bend) up to a given beat.
-    // Used to restore channel state after a graph swap.
+    // Used to restore channel state after a graph swap. Allocates: main
+    // thread / tests only. The audio thread uses Dispatcher::restore_setup.
     std::vector<SchedEvent> get_setup_events_before(double beat) const;
+
+    // Setup events (program/volume/pan/bend) in schedule order, and for each
+    // the position (in setup_idx) of the next setup event with the same
+    // (node, channel, type), or -1. Built in from_json so the audio thread
+    // can find "the latest value at beat X" without a map.
+    const std::vector<uint32_t>& setup_indices() const { return setup_idx_; }
+    const std::vector<int32_t>&  setup_next_same() const { return setup_next_; }
 
 private:
     std::vector<SchedEvent> events_;
     double total_length_ = 0.0;
+    std::vector<uint32_t>   setup_idx_;
+    std::vector<int32_t>    setup_next_;
+    void index_setup_events();
 };
 
 // ---------------------------------------------------------------------------
@@ -78,13 +89,21 @@ private:
 
 class Dispatcher {
 public:
+    Dispatcher();
+    ~Dispatcher();   // frees current + pending (callbacks must be stopped)
+    Dispatcher(const Dispatcher&) = delete;
+    Dispatcher& operator=(const Dispatcher&) = delete;
+
     // Swap in a new schedule (called from main thread; atomic pointer swap).
-    // The old schedule is returned so the caller can delete it off the audio thread.
+    // Returns the previous PENDING schedule (never seen by the audio thread),
+    // which the caller deletes.
     Schedule* swap_schedule(Schedule* next);
 
-    // Called at the start of each block to check for a pending schedule swap.
-    // Returns true if a swap occurred.
-    bool check_pending();
+    // Install a pending schedule, if any. Returns true if a swap occurred and
+    // hands back the replaced schedule in `retired` (never deletes it: the
+    // audio thread must not free). Ownership rule: exactly ONE thread calls
+    // this at a time — the callback while one is live, else the main thread.
+    bool check_pending(Schedule*& retired);
 
     // Dispatch all events in [start_beat, end_beat) to graph nodes.
     void dispatch(double start_beat, double end_beat, Graph* graph);
@@ -97,6 +116,11 @@ public:
 
     // Apply setup events immediately (called after graph swap during playback)
     void apply_setup_events(const std::vector<SchedEvent>& events, Graph* graph, double current_beat);
+
+    // Allocation-free equivalent of
+    //   apply_setup_events(current_schedule()->get_setup_events_before(beat), graph, beat)
+    // for the audio thread.
+    void restore_setup(Graph* graph, double current_beat);
 
     // Access current schedule (for extracting setup events)
     const Schedule* current_schedule() const { return current_; }
@@ -122,5 +146,8 @@ private:
     size_t                   idx_      { 0 };
     std::vector<ActiveNote>  active_;
 
+    std::vector<ActiveNote>  survivors_;   // scratch for collect_orphaned_notes
+
     void reindex(double beat);
+    void skip_setup_at(double current_beat);
 };

@@ -85,6 +85,17 @@ static std::string make_graph(bool two_voices) {
     return json{{"bpm", 120}, {"nodes", nodes}, {"connections", conns}}.dump();
 }
 
+// Setup events only: the engine's per-block path (commands, loop wrap,
+// dispatch, graph process) runs, but no synth voice is ever allocated.
+static std::string make_noteless_schedule() {
+    json ev = json::array();
+    ev.push_back({{"beat", -1.0}, {"type", "volume"}, {"node_id", "track_a"},
+                  {"channel", 0}, {"value", 100}});
+    ev.push_back({{"beat", 3.99}, {"type", "pan"}, {"node_id", "track_a"},
+                  {"channel", 0}, {"pitch", 64}});
+    return json{{"events", ev}}.dump();
+}
+
 static std::string make_schedule(int variant) {
     json ev = json::array();
     for (int i = 0; i < 16; ++i) {
@@ -116,8 +127,28 @@ int main(int argc, char** argv) {
     assert(eng.start_driver(/*realtime=*/false, /*capture=*/false).empty());
     eng.play();
 
-    // Quiet phase: steady playback, no main-thread traffic. Anything counted
-    // here is per-block allocation inside process_block itself.
+    // Engine-only phase: looping playback with no notes and no main-thread
+    // traffic. Every heap call counted here is the engine allocating inside
+    // the callback (P4 made this zero; it was ~2 per node per block).
+    int engine_allocs_fail = 0;
+    {
+        eng.set_schedule(make_noteless_schedule());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // swap installs
+        g_rt_allocs.store(0); g_rt_frees.store(0);
+        g_counting.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        g_counting.store(false);
+        std::printf("engine-only playback: %llu new / %llu delete on the audio thread "
+                    "(must be 0)\n",
+                    (unsigned long long)g_rt_allocs.load(), (unsigned long long)g_rt_frees.load());
+        if (g_rt_allocs.load() || g_rt_frees.load()) engine_allocs_fail = 1;
+        g_rt_allocs.store(0); g_rt_frees.store(0);
+        eng.set_schedule(make_schedule(0));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    // Quiet phase with notes: also counts the synth's own allocations (the
+    // debug sine keeps voices in an unordered_map) — reported, not asserted.
     {
         uint64_t b0 = json::parse(eng.stats_json(false))["blocks"].get<uint64_t>();
         g_counting.store(true);
@@ -125,8 +156,8 @@ int main(int argc, char** argv) {
         g_counting.store(false);
         uint64_t b1 = json::parse(eng.stats_json(false))["blocks"].get<uint64_t>();
         uint64_t n = b1 > b0 ? b1 - b0 : 1;
-        std::printf("quiet playback: %llu blocks, %.2f new / %.2f delete per block "
-                    "on the audio thread (P4 target: 0)\n",
+        std::printf("playback with notes: %llu blocks, %.2f new / %.2f delete per block "
+                    "on the audio thread (synth voices)\n",
                     (unsigned long long)n, double(g_rt_allocs.load()) / n,
                     double(g_rt_frees.load()) / n);
         g_rt_allocs.store(0);
@@ -223,8 +254,12 @@ int main(int argc, char** argv) {
                 (unsigned long long)st["params_applied"].get<uint64_t>(),
                 (unsigned long long)st["nodes_live"].get<uint64_t>());
     std::printf("audio-thread heap calls during hammer: %llu new, %llu delete "
-                "(real-time hygiene, P4 target: 0)\n",
+                "(synth voices + seek/stop churn; informational)\n",
                 (unsigned long long)rt_allocs, (unsigned long long)rt_frees);
+    if (engine_allocs_fail) {
+        std::fprintf(stderr, "FAIL: the engine allocated inside the audio callback\n");
+        return 1;
+    }
     if (st["blocks"].get<uint64_t>() == 0) {
         std::fprintf(stderr, "FAIL: no blocks processed\n");
         return 1;

@@ -270,12 +270,16 @@ private:
         std::string                  spec;     // node JSON minus control-port values
         std::string                  wiring;   // node-held wiring signature
         bool                         adopted = false;
+        // Per-block port buffer views, sized at activate() so process()
+        // never allocates on the audio thread.
+        std::vector<PortBuffer>      in_pb, out_pb;
     };
 
     std::vector<NodeEntry>                        nodes_;
     std::unordered_map<std::string, int>          node_index_;
     std::vector<Connection>                       connections_;
     std::vector<std::string>                      eval_order_;
+    std::vector<int>                              eval_idx_;   // eval_order_ as nodes_ indices
 
     BufferPool                                    pool_;
     float*                                        output_L_ = nullptr;

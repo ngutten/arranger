@@ -84,6 +84,11 @@ static std::vector<uint8_t> make_wav(const std::vector<float>& pcm_interleaved,
 // ---------------------------------------------------------------------------
 
 AudioEngine::AudioEngine(const AudioEngineConfig& cfg) : cfg_(cfg) {
+    // Preallocate everything the callback touches, so it never allocates.
+    cmd_ring_.resize(CMD_RING);
+    for (auto& ce : cmd_ring_) { ce.node_id.reserve(64); ce.param.reserve(64); }
+    orphans_.reserve(1024);
+
     // Opt-in [ENGDBG] logging, mirrors ARRANGER_UI_DEBUG on the Python side.
     if (const char* e = std::getenv("ARRANGER_ENGINE_DEBUG"))
         debug_log_ = (*e && std::strcmp(e, "0") != 0);
@@ -111,6 +116,7 @@ AudioEngine::AudioEngine(const AudioEngineConfig& cfg) : cfg_(cfg) {
 
 AudioEngine::~AudioEngine() {
     close();
+    drain_retired();
     if (cfg_.enable_audio) Pa_Terminate();
 }
 
@@ -174,8 +180,7 @@ void AudioEngine::close() {
             fprintf(stderr, "[AudioEngine] Pa_CloseStream: %s\n", Pa_GetErrorText(err));
         stream_ = nullptr;
     }
-    // Free any pending loop state
-    delete pending_loop_.exchange(nullptr, std::memory_order_relaxed);
+    drain_retired();   // callbacks are stopped: free what they handed back
     // Stop the audio thread from seeing either graph before we free them
     active_graph_.store(nullptr, std::memory_order_release);
     if (owned_graph_) {
@@ -218,7 +223,7 @@ std::string AudioEngine::set_graph(const std::string& graph_json) {
     // Extract BPM from graph JSON if present
     try {
         auto j = nlohmann::json::parse(graph_json);
-        if (j.contains("bpm")) bpm_ = j["bpm"].get<float>();
+        if (j.contains("bpm")) bpm_.store(j["bpm"].get<float>(), std::memory_order_relaxed);
     } catch (...) {}
 
     {
@@ -355,23 +360,48 @@ std::string AudioEngine::set_schedule(const std::string& schedule_json) {
         }
     }
 
-    dispatcher_.swap_schedule(sched.release());
+    drain_retired();
+    // A schedule still pending was never seen by the audio thread: ours to free.
+    delete dispatcher_.swap_schedule(sched.release());
 
-    // When the stream is idle, apply immediately on the calling thread so
-    // render_offline() and arrangement_length() work without needing the audio
-    // callback to run.  When the stream is live, leave the swap pending: the
-    // audio thread picks it up in process_block(), where it can both restore
-    // channel state and release notes orphaned by the new schedule (e.g. a
-    // track that was just muted) — neither of which is safe to do from here.
-    if (!playing_.load(std::memory_order_relaxed)) {
-        dispatcher_.check_pending();
-    }
+    // With no callback running, install it now so arrangement_length() etc.
+    // see it. With a callback live (playing OR stopped — the callback runs for
+    // preview notes either way), the audio thread is the dispatcher's only
+    // owner: it installs the schedule at the next block, where it can also
+    // restore channel state and release notes orphaned by the swap. Doing it
+    // here raced the callback (use-after-free on the old schedule).
+    // render_offline() parks the callback and installs any pending one itself.
+    adopt_pending_schedule_main();
     return {};
+}
+
+void AudioEngine::adopt_pending_schedule_main() {
+    if (callback_live()) return;
+    Schedule* retired = nullptr;
+    dispatcher_.check_pending(retired);
+    delete retired;
+}
+
+void AudioEngine::retire_schedule(Schedule* s) {
+    if (!s) return;
+    for (auto& slot : retired_sched_) {
+        Schedule* expected = nullptr;
+        if (slot.compare_exchange_strong(expected, s, std::memory_order_acq_rel))
+            return;
+    }
+    // All slots full: the main thread hasn't drained in 64 swaps (it drains on
+    // every set_schedule / get_position). Freeing here is the lesser evil.
+    delete s;
+}
+
+void AudioEngine::drain_retired() {
+    for (auto& slot : retired_sched_)
+        delete slot.exchange(nullptr, std::memory_order_acq_rel);
 }
 
 void AudioEngine::play() {
     drain_transport_callbacks();  // flush any pending stop from previous run
-    dispatcher_.check_pending();  // make sure latest schedule is active
+    adopt_pending_schedule_main();  // no callback: install now; else next block does
     setup_restore_pending_.store(true, std::memory_order_release);  // restore channel state
     send_cmd(Cmd::Play);
 }
@@ -385,7 +415,7 @@ void AudioEngine::prerender() {
     if (!g) return;
 
     // Forward BPM to all plugins so they can compute frame durations.
-    float bpm = bpm_;
+    float bpm = bpm_.load(std::memory_order_relaxed);
     for (const auto& nid : g->eval_order()) {
         if (Node* n = g->find_node(nid))
             n->set_bpm(bpm);
@@ -417,14 +447,32 @@ void AudioEngine::seek(double beat) {
     send_cmd(Cmd::Seek, beat);
 }
 
-void AudioEngine::set_loop(double start, double end) {
-    auto* ls = new LoopState{start, end, true};
-    delete pending_loop_.exchange(ls, std::memory_order_acq_rel);
+void AudioEngine::set_loop(double start, double end) { publish_loop(start, end, true); }
+
+void AudioEngine::disable_loop() { publish_loop(0.0, 0.0, false); }
+
+void AudioEngine::publish_loop(double start, double end, bool enabled) {
+    std::lock_guard<std::mutex> lk(loop_write_mutex_);
+    const uint32_t seq = loop_seq_.load(std::memory_order_relaxed);
+    loop_seq_.store(seq + 1, std::memory_order_relaxed);          // odd: writing
+    std::atomic_thread_fence(std::memory_order_release);
+    loop_start_.store(start, std::memory_order_relaxed);
+    loop_end_.store(end, std::memory_order_relaxed);
+    loop_enabled_.store(enabled, std::memory_order_relaxed);
+    loop_seq_.store(seq + 2, std::memory_order_release);          // even: done
 }
 
-void AudioEngine::disable_loop() {
-    auto* ls = new LoopState{0, 0, false};
-    delete pending_loop_.exchange(ls, std::memory_order_acq_rel);
+void AudioEngine::poll_loop() {
+    const uint32_t s1 = loop_seq_.load(std::memory_order_acquire);
+    if (s1 == loop_seen_seq_ || (s1 & 1u)) return;   // unchanged, or mid-write: next block
+    LoopState ls;
+    ls.start   = loop_start_.load(std::memory_order_relaxed);
+    ls.end     = loop_end_.load(std::memory_order_relaxed);
+    ls.enabled = loop_enabled_.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (loop_seq_.load(std::memory_order_relaxed) != s1) return;  // torn: retry next block
+    active_loop_   = ls;
+    loop_seen_seq_ = s1;
 }
 
 void AudioEngine::set_tempo_map(TempoMap map) {
@@ -469,7 +517,7 @@ void AudioEngine::set_tempo_map(TempoMap map) {
 
 float AudioEngine::current_bpm() const {
     double beat = current_beat_.load(std::memory_order_relaxed);
-    return tempo().bpm_at(beat, bpm_);
+    return tempo().bpm_at(beat, bpm_.load(std::memory_order_relaxed));
 }
 
 MeterSnapshot AudioEngine::master_meter() const {
@@ -500,19 +548,103 @@ void AudioEngine::set_param(const std::string& nid, const std::string& param, fl
 }
 
 void AudioEngine::send_cmd(Cmd c, double arg) {
-    std::lock_guard<std::mutex> lk(cmd_mutex_);
-    cmd_queue_.push_back({c, arg});
+    push_cmd(c, arg, nullptr, nullptr, 0.0f);
 }
 
 void AudioEngine::send_param_cmd(const std::string& node_id,
                                   const std::string& param, float value) {
+    push_cmd(Cmd::SetParam, 0.0, &node_id, &param, value);
+}
+
+void AudioEngine::push_cmd(Cmd c, double arg, const std::string* node_id,
+                           const std::string* param, float value) {
     std::lock_guard<std::mutex> lk(cmd_mutex_);
-    CmdEntry e;
-    e.cmd     = Cmd::SetParam;
-    e.node_id = node_id;
-    e.param   = param;
-    e.value   = value;
-    cmd_queue_.push_back(std::move(e));
+    for (int wait = 0;; ++wait) {
+        const size_t h = cmd_head_.load(std::memory_order_relaxed);
+        const size_t t = cmd_tail_.load(std::memory_order_acquire);
+        if (h - t < CMD_RING) {
+            // Slot strings keep their reserved capacity: assigning here (main
+            // thread) may allocate for a long id, but the consumer only reads.
+            CmdEntry& ce = cmd_ring_[h % CMD_RING];
+            ce.cmd   = c;
+            ce.arg   = arg;
+            ce.value = value;
+            if (node_id) ce.node_id.assign(*node_id); else ce.node_id.clear();
+            if (param)   ce.param.assign(*param);     else ce.param.clear();
+            cmd_head_.store(h + 1, std::memory_order_release);
+            return;
+        }
+        // Full. With no callback running we are the consumer: apply now.
+        if (!callback_live()) { drain_cmds(); continue; }
+        if (wait > 5000) {   // ~0.5 s: the callback has stalled
+            fprintf(stderr, "[AudioEngine] command queue full; dropping command\n");
+            return;
+        }
+#ifndef AS_PLATFORM_WINDOWS
+        usleep(100);
+#else
+        Sleep(1);
+#endif
+    }
+}
+
+size_t AudioEngine::drain_cmds() {
+    size_t t = cmd_tail_.load(std::memory_order_relaxed);
+    const size_t h = cmd_head_.load(std::memory_order_acquire);
+    const size_t n = h - t;
+    for (; t != h; ++t) apply_cmd(cmd_ring_[t % CMD_RING]);
+    cmd_tail_.store(t, std::memory_order_release);
+    return n;
+}
+
+void AudioEngine::apply_cmd(const CmdEntry& ce) {
+    switch (ce.cmd) {
+        case Cmd::Play:
+            playing_.store(true, std::memory_order_relaxed);
+            break;
+        case Cmd::Stop: {
+            playing_.store(false, std::memory_order_relaxed);
+            Graph* g = active_graph_.load(std::memory_order_acquire);
+            if (g) {
+                // all notes off on all synth nodes
+                for (auto& nid : g->eval_order()) {
+                    auto* n = g->find_node(nid);
+                    if (n) n->all_notes_off(-1);
+                }
+            }
+            dispatcher_.clear_active();
+            break;
+        }
+        case Cmd::Seek:
+            dispatcher_.seek(ce.arg);
+            current_beat_.store(ce.arg, std::memory_order_relaxed);
+            {
+                Graph* g = active_graph_.load(std::memory_order_acquire);
+                if (g) for (auto& nid : g->eval_order()) {
+                    auto* n = g->find_node(nid);
+                    if (n) {
+                        n->all_notes_off(-1);
+                        n->on_seek(ce.arg);
+                    }
+                }
+            }
+            break;
+        case Cmd::AllNotesOff: {
+            Graph* g = active_graph_.load(std::memory_order_acquire);
+            if (g) for (auto& nid : g->eval_order()) {
+                auto* n = g->find_node(nid);
+                if (n) n->all_notes_off(-1);
+            }
+            dispatcher_.clear_active();
+            break;
+        }
+        case Cmd::SetParam: {
+            Graph* g = active_graph_.load(std::memory_order_acquire);
+            if (g) g->set_param(ce.node_id, ce.param, ce.value);
+            st_params_applied_.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
 }
 
 void AudioEngine::poll() {
@@ -723,72 +855,15 @@ void AudioEngine::process_block(float* L, float* R, int frames) {
 }
 
 void AudioEngine::process_block_inner(float* L, float* R, int frames) {
-    // Process pending commands
-    {
-        std::lock_guard<std::mutex> lk(cmd_mutex_);
-        for (auto& ce : cmd_queue_) {
-            switch (ce.cmd) {
-                case Cmd::Play:
-                    playing_.store(true, std::memory_order_relaxed);
-                    break;
-                case Cmd::Stop: {
-                    playing_.store(false, std::memory_order_relaxed);
-                    Graph* g = active_graph_.load(std::memory_order_acquire);
-                    if (g) {
-                        // all notes off on all synth nodes
-                        for (auto& nid : g->eval_order()) {
-                            auto* n = g->find_node(nid);
-                            if (n) n->all_notes_off(-1);
-                        }
-                    }
-                    dispatcher_.clear_active();
-                    break;
-                }
-                case Cmd::Seek:
-                    dispatcher_.seek(ce.arg);
-                    current_beat_.store(ce.arg, std::memory_order_relaxed);
-                    {
-                        Graph* g = active_graph_.load(std::memory_order_acquire);
-                        if (g) for (auto& nid : g->eval_order()) {
-                            auto* n = g->find_node(nid);
-                            if (n) {
-                                n->all_notes_off(-1);
-                                n->on_seek(ce.arg);
-                            }
-                        }
-                    }
-                    break;
-                case Cmd::AllNotesOff: {
-                    Graph* g = active_graph_.load(std::memory_order_acquire);
-                    if (g) for (auto& nid : g->eval_order()) {
-                        auto* n = g->find_node(nid);
-                        if (n) n->all_notes_off(-1);
-                    }
-                    dispatcher_.clear_active();
-                    break;
-                }
-                case Cmd::SetParam: {
-                    Graph* g = active_graph_.load(std::memory_order_acquire);
-                    if (g) g->set_param(ce.node_id, ce.param, ce.value);
-                    st_params_applied_.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                }
-            }
-        }
-        cmd_queue_.clear();
-    }
-
-    // Check for pending loop state — copy by value to avoid use-after-free
-    {
-        LoopState* ls = pending_loop_.exchange(nullptr, std::memory_order_acq_rel);
-        if (ls) {
-            active_loop_ = *ls;
-            delete ls;
-        }
-    }
+    // Commands, then loop range (both lock- and allocation-free).
+    drain_cmds();
+    poll_loop();
 
     // Check for pending schedule swap
-    bool schedule_swapped = dispatcher_.check_pending();
+    // (This thread is the dispatcher's sole owner while the callback runs.)
+    Schedule* retired = nullptr;
+    bool schedule_swapped = dispatcher_.check_pending(retired);
+    if (retired) retire_schedule(retired);   // freed on the main thread
     if (schedule_swapped) st_schedule_swaps_.fetch_add(1, std::memory_order_relaxed);
 
     Graph* graph = active_graph_.load(std::memory_order_acquire);
@@ -809,14 +884,8 @@ void AudioEngine::process_block_inner(float* L, float* R, int frames) {
         if (now_playing) setup_needed = true;
     }
     
-    if (setup_needed && graph) {
-        const Schedule* sched = dispatcher_.current_schedule();
-        if (sched) {
-            double beat = current_beat_.load(std::memory_order_relaxed);
-            auto setup_events = sched->get_setup_events_before(beat);
-            dispatcher_.apply_setup_events(setup_events, graph, beat);
-        }
-    }
+    if (setup_needed && graph)
+        dispatcher_.restore_setup(graph, current_beat_.load(std::memory_order_relaxed));
 
     // Release notes left hanging by the swap: if the new schedule has no future
     // note_off for a still-sounding note (its track was muted, its placement
@@ -824,13 +893,13 @@ void AudioEngine::process_block_inner(float* L, float* R, int frames) {
     // sustained instruments (DDSP/wind); decaying samples masked it by fading out.
     if (schedule_swapped && graph && playing_.load(std::memory_order_relaxed)) {
         double beat = current_beat_.load(std::memory_order_relaxed);
-        std::vector<Dispatcher::ActiveNote> orphans;
-        dispatcher_.collect_orphaned_notes(beat, orphans);
-        for (const auto& an : orphans) {
+        orphans_.clear();                      // reserved: no allocation
+        dispatcher_.collect_orphaned_notes(beat, orphans_);
+        for (const auto& an : orphans_) {
             if (Node* n = graph->find_node(an.node_id))
                 n->note_off(an.channel, an.pitch);
         }
-        st_orphan_releases_.fetch_add(orphans.size(), std::memory_order_relaxed);
+        st_orphan_releases_.fetch_add(orphans_.size(), std::memory_order_relaxed);
     }
 
     bool now_playing = playing_.load(std::memory_order_relaxed);
@@ -847,7 +916,7 @@ void AudioEngine::process_block_inner(float* L, float* R, int frames) {
         // Still process graph (for preview notes) but without advancing beat
         if (graph) {
             double beat = current_beat_.load(std::memory_order_relaxed);
-            float cur_bpm = tempo().bpm_at(beat, bpm_);
+            float cur_bpm = tempo().bpm_at(beat, bpm_.load(std::memory_order_relaxed));
             double bps  = cur_bpm / 60.0 / cfg_.sample_rate;
             ProcessContext ctx { frames, cfg_.sample_rate, cur_bpm,
                                  beat, bps };
@@ -872,9 +941,10 @@ void AudioEngine::process_block_inner(float* L, float* R, int frames) {
     // BPM: use tempo map if available, otherwise fixed bpm_
     double beat_pos = current_beat_.load(std::memory_order_relaxed);
     const TempoMap& tmap = tempo();   // load once: consistent for this block
-    float bpm = tmap.bpm_at(beat_pos, bpm_);
+    const float base_bpm = bpm_.load(std::memory_order_relaxed);
+    float bpm = tmap.bpm_at(beat_pos, base_bpm);
     double bps      = bpm / 60.0 / cfg_.sample_rate;  // beats per sample
-    double end_beat = tmap.advance(beat_pos, frames, cfg_.sample_rate, bpm_);
+    double end_beat = tmap.advance(beat_pos, frames, cfg_.sample_rate, base_bpm);
 
     // Dispatch events to graph nodes
     dispatcher_.dispatch(beat_pos, end_beat, graph);
@@ -933,22 +1003,9 @@ std::vector<float> AudioEngine::render_offline(float tail_seconds, double durati
     Graph* graph = active_graph_.load(std::memory_order_acquire);
     if (!graph) return {};
 
-    float bpm     = bpm_;
-    double length = (duration_beats > 0.0) ? duration_beats
-                                            : dispatcher_.arrangement_length();
-    if (length <= 0.0) return {};
-
-    // Main thread is the only tempo writer and this runs on it, so the map
-    // can't be retired underneath us here.
-    const TempoMap& tmap = tempo();
-    double total_seconds = tmap.empty()
-        ? (length * 60.0 / bpm + tail_seconds)
-        : (tmap.beat_to_seconds(length, bpm) + tail_seconds);
-    int    total_frames  = static_cast<int>(total_seconds * cfg_.sample_rate);
-    int    block         = cfg_.block_size;
-
-    // Pause real-time stream so the callback doesn't race with our render.
-    // Pa_StopStream waits for the current callback to finish before returning.
+    // Park every callback FIRST: from here until resume_callbacks() the main
+    // thread is the sole owner of the dispatcher, the graph and the command
+    // queue. Pa_StopStream waits for the current callback to finish.
     bool stream_was_running = stream_ != nullptr;
     // The headless driver is a callback too: park it for the render.
     const bool driver_was_running = driver_running();
@@ -962,27 +1019,64 @@ std::vector<float> AudioEngine::render_offline(float tail_seconds, double durati
             fprintf(stderr, "[AudioEngine] render_offline Pa_StopStream: %s\n",
                     Pa_GetErrorText(stop_err));
     }
-
-    // Apply any queued parameter changes before rendering.  The live audio
-    // thread drains cmd_queue_ in process_block(), but the loop below calls
-    // graph->process() directly and never runs process_block — so without this
-    // a set_param issued before an offline render (e.g. a headless render
-    // script) would be silently dropped.  We apply SetParam here (safe: the RT
-    // stream is stopped above) and leave transport commands (Play/Stop/Seek/
-    // AllNotesOff) in the queue for the live thread, since the offline render
-    // drives its own transport via the dispatcher.
-    {
-        std::lock_guard<std::mutex> lk(cmd_mutex_);
-        std::vector<CmdEntry> keep;
-        keep.reserve(cmd_queue_.size());
-        for (auto& ce : cmd_queue_) {
-            if (ce.cmd == Cmd::SetParam)
-                graph->set_param(ce.node_id, ce.param, ce.value);
-            else
-                keep.push_back(std::move(ce));
+    auto resume_callbacks = [&]() {
+        if (stream_was_running) {
+            dispatcher_.seek(saved_beat);
+            current_beat_.store(saved_beat, std::memory_order_relaxed);
+            PaError resume_err = Pa_StartStream(static_cast<PaStream*>(stream_));
+            if (resume_err != paNoError)
+                fprintf(stderr, "[AudioEngine] render_offline Pa_StartStream: %s\n",
+                        Pa_GetErrorText(resume_err));
         }
-        cmd_queue_.swap(keep);
+        if (driver_was_running) {
+            dispatcher_.seek(saved_beat);
+            current_beat_.store(saved_beat, std::memory_order_relaxed);
+            start_driver(driver_was_realtime, driver_was_capturing);
+        }
+    };
+
+    // A schedule sent while the callback was live may still be pending.
+    {
+        Schedule* retired = nullptr;
+        dispatcher_.check_pending(retired);
+        delete retired;
+        drain_retired();
     }
+
+    // Apply queued parameter changes before rendering: the loop below calls
+    // graph->process() directly and never runs process_block, so a set_param
+    // issued before an offline render would otherwise be dropped. Transport
+    // commands (Play/Stop/Seek/AllNotesOff) are put back for the live
+    // callback, since the offline render drives its own transport.
+    {
+        std::vector<CmdEntry> keep;
+        {
+            size_t t = cmd_tail_.load(std::memory_order_relaxed);
+            const size_t h = cmd_head_.load(std::memory_order_acquire);
+            for (; t != h; ++t) {
+                const CmdEntry& ce = cmd_ring_[t % CMD_RING];
+                if (ce.cmd == Cmd::SetParam) apply_cmd(ce);
+                else                         keep.push_back(ce);
+            }
+            cmd_tail_.store(t, std::memory_order_release);
+        }
+        for (auto& ce : keep)
+            push_cmd(ce.cmd, ce.arg, &ce.node_id, &ce.param, ce.value);
+    }
+
+    float bpm     = bpm_.load(std::memory_order_relaxed);
+    double length = (duration_beats > 0.0) ? duration_beats
+                                            : dispatcher_.arrangement_length();
+    if (length <= 0.0) { resume_callbacks(); return {}; }
+
+    // Main thread is the only tempo writer and this runs on it, so the map
+    // can't be retired underneath us here.
+    const TempoMap& tmap = tempo();
+    double total_seconds = tmap.empty()
+        ? (length * 60.0 / bpm + tail_seconds)
+        : (tmap.beat_to_seconds(length, bpm) + tail_seconds);
+    int    total_frames  = static_cast<int>(total_seconds * cfg_.sample_rate);
+    int    block         = cfg_.block_size;
 
     std::vector<float> output;
     output.reserve(total_frames * 2);
@@ -1028,21 +1122,9 @@ std::vector<float> AudioEngine::render_offline(float tail_seconds, double durati
     // main thread and the PA stream is stopped for the render duration.
     graph->notify_transport_stop();
 
-    // Resume the real-time stream, restoring beat position to pre-render state
-    // so live playback isn't disrupted by the offline render scrub.
-    if (stream_was_running) {
-        dispatcher_.seek(saved_beat);
-        current_beat_.store(saved_beat, std::memory_order_relaxed);
-        PaError resume_err = Pa_StartStream(static_cast<PaStream*>(stream_));
-        if (resume_err != paNoError)
-            fprintf(stderr, "[AudioEngine] render_offline Pa_StartStream: %s\n",
-                    Pa_GetErrorText(resume_err));
-    }
-    if (driver_was_running) {
-        dispatcher_.seek(saved_beat);
-        current_beat_.store(saved_beat, std::memory_order_relaxed);
-        start_driver(driver_was_realtime, driver_was_capturing);
-    }
+    // Resume the real-time callback, restoring beat position to pre-render
+    // state so live playback isn't disrupted by the offline render scrub.
+    resume_callbacks();
 
     return output;
 }
