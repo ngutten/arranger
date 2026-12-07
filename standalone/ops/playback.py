@@ -116,8 +116,12 @@ def build_pattern_preview(state):
         }]
     }]
 
+    # The engine renders these (playback's own builder on a synthetic
+    # placement); 'tracks' above only feeds the no-engine fallback renderers.
+    from ..core.schedule import pattern_preview_events
     return {'bpm': state.bpm, 'tsNum': state.ts_num,
-            'tsDen': state.ts_den, 'tracks': tracks}
+            'tsDen': state.ts_den, 'tracks': tracks,
+            'events': pattern_preview_events(state)}
 
 
 def build_beat_pattern_preview(state):
@@ -162,8 +166,10 @@ def build_beat_pattern_preview(state):
     if not tracks:
         return None
 
+    from ..core.schedule import beat_pattern_preview_events
     return {'bpm': state.bpm, 'tsNum': state.ts_num,
-            'tsDen': state.ts_den, 'tracks': tracks}
+            'tsDen': state.ts_den, 'tracks': tracks,
+            'events': beat_pattern_preview_events(state)}
 
 
 def render_and_play_arr(arr, sf2_path, player, engine=None):

@@ -76,13 +76,15 @@ class FluidSynthInstrument:
     def set_program(self, channel: int, bank: int, program: int) -> None:
         # GM convention: channel 9 is drums. Most SF2 files put drum kits
         # at bank 128. If the caller says bank 0 on channel 9, try bank 128
-        # first (standard GM SF2 layout), fall back to bank 0.
-        if channel == 9 and bank == 0:
+        # first (standard GM SF2 layout), fall back to bank 0. The shared
+        # schedule builder already sends 128 for channel-9 bank 0 (as the C++
+        # engine expects), so treat 128 the same way.
+        if channel == 9 and bank in (0, 128):
             try:
                 self.fs.program_select(channel, self.sfid, 128, program)
                 return
             except Exception:
-                pass
+                bank = 0
         self.fs.program_select(channel, self.sfid, bank, program)
 
     def set_channel_volume(self, channel: int, volume: int) -> None:
@@ -437,95 +439,15 @@ def _emit_note_tune_events(events, channel, note_pitch, note_start, note_duratio
 
 
 def build_schedule(state) -> list[SchedEvent]:
-    """Build a sorted event schedule from the current AppState.
+    """Sorted event schedule for this (pure-Python fallback) engine.
 
-    Notes with pitch bend data emit per-note tune events (EVT_NOTE_TUNE) on the
-    track's own channel.  FluidSynth handles per-note tuning natively via
-    fluid_synth_tune_notes, eliminating the need for a dedicated bend-channel pool.
-
-    This runs on the main thread. The result is an immutable list that
-    gets swapped atomically into the engine.
+    The same events the C++ engine plays (core.schedule.server_events —
+    mute/solo, beat-track volume, drum bank, per-note tune/attrs), minus the
+    node routing / control events this engine has no consumer for.
+    Runs on the main thread; the result is swapped atomically into the engine.
     """
-    events: list[SchedEvent] = []
-
-    # Track channel assignments and programs
-    for t in state.tracks:
-        ch = t.channel & 0x0F
-        events.append(SchedEvent(beat=-1, event_type=EVT_PROGRAM, channel=ch,
-                                 pitch=t.program, velocity=t.bank))
-        events.append(SchedEvent(beat=-1, event_type=EVT_VOLUME, channel=ch,
-                                 pitch=t.volume))
-
-    # Beat instrument programs (typically channel 9)
-    for inst in state.beat_kit:
-        ch = inst.channel & 0x0F
-        events.append(SchedEvent(beat=-1, event_type=EVT_PROGRAM, channel=ch,
-                                 pitch=inst.program, velocity=inst.bank))
-
-    from ..ops.variations import resolve_placement_notes
-
-    for pl in state.placements:
-        t = state.find_track(pl.track_id)
-        if not t:
-            continue
-        notes, pat_length, pat_key, pat_scale = resolve_placement_notes(state, pl)
-        if notes is None:
-            continue
-        ch = t.channel & 0x0F
-        pmap = state.placement_pitch_map(pl)
-        reps = pl.repeats or 1
-        for rep in range(reps):
-            offset = pl.time + rep * pat_length
-            for n in notes:
-                p = pmap(n.pitch)
-                v = max(1, min(127, n.velocity))
-                on_beat = offset + n.start
-                off_beat = on_beat + n.duration
-
-                note_ch = ch  # always use the track channel
-                if n.bend:
-                    _emit_note_tune_events(events, note_ch, p, on_beat, n.duration, n.bend)
-
-                events.append(SchedEvent(beat=on_beat, event_type=EVT_NOTE_ON,
-                                         channel=note_ch, pitch=p, velocity=v))
-                events.append(SchedEvent(beat=off_beat, event_type=EVT_NOTE_OFF,
-                                         channel=note_ch, pitch=p))
-
-                for attr_id, attr_val in (n.attrs or {}).items():
-                    events.append(SchedEvent(beat=on_beat, event_type=EVT_NOTE_ATTR,
-                                             channel=note_ch, pitch=p,
-                                             value=float(attr_val), attr=attr_id))
-
-    # Beat placements (no bend support — drums don't bend)
-    for bp in state.beat_placements:
-        bt = state.find_beat_track(bp.track_id)
-        bpat = state.find_beat_pattern(bp.pattern_id)
-        if not bt or not bpat:
-            continue
-        reps = bp.repeats or 1
-        for inst in state.beat_kit:
-            grid = bpat.grid.get(inst.id)
-            if not grid:
-                continue
-            ch = inst.channel & 0x0F
-            step_dur = bpat.length / len(grid)
-            for rep in range(reps):
-                offset = bp.time + rep * bpat.length
-                for step_idx, vel in enumerate(grid):
-                    if vel > 0:
-                        on_beat = offset + step_idx * step_dur
-                        off_beat = on_beat + step_dur * 0.8
-                        events.append(SchedEvent(beat=on_beat, event_type=EVT_NOTE_ON,
-                                                 channel=ch, pitch=inst.pitch,
-                                                 velocity=vel))
-                        events.append(SchedEvent(beat=off_beat, event_type=EVT_NOTE_OFF,
-                                                 channel=ch, pitch=inst.pitch))
-
-    # Sort: by beat, then: note-offs, tune/bend/prog/vol, note-ons
-    _order = {EVT_NOTE_OFF: 0, EVT_NOTE_TUNE: 1, EVT_BEND: 1,
-              EVT_PROGRAM: 1, EVT_VOLUME: 1, EVT_NOTE_ATTR: 1, EVT_NOTE_ON: 2}
-    events.sort(key=lambda e: (e.beat, _order.get(e.event_type, 1)))
-    return events
+    from .schedule import sched_events
+    return sched_events(state)
 
 
 def compute_arrangement_length(state) -> float:

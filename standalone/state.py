@@ -1045,80 +1045,10 @@ class AppState:
                             self.compute_transpose(pl))
 
     def build_arrangement(self) -> dict:
-        """Build arrangement dict for MIDI export / audio rendering."""
-        from .ops.variations import resolve_placement_notes
-        melodic_tracks = []
-        for t in self.tracks:
-            trk = {
-                'name': t.name, 'channel': t.channel, 'bank': t.bank,
-                'program': t.program, 'volume': t.volume, 'pan': t.pan,
-                'placements': [],
-            }
-            for p in self.placements:
-                if p.track_id != t.id:
-                    continue
-                notes, pat_length, pat_key, pat_scale = resolve_placement_notes(self, p)
-                if notes is None:
-                    continue
-                pmap = self.placement_pitch_map(p)
-                nds = []
-                for n in notes:
-                    nd = n.to_dict()
-                    nd['pitch'] = pmap(n.pitch)
-                    nds.append(nd)
-                trk['placements'].append({
-                    'pattern': {
-                        'notes': nds,
-                        'length': pat_length,
-                    },
-                    'time': p.time,
-                    'transpose': 0,   # already applied per note (pmap)
-                    'repeats': p.repeats or 1,
-                })
-            melodic_tracks.append(trk)
-
-        beat_tracks = []
-        for inst in self.beat_kit:
-            placements = []
-            for bp in self.beat_placements:
-                bt = self.find_beat_track(bp.track_id)
-                if not bt:
-                    continue
-                pat = self.find_beat_pattern(bp.pattern_id)
-                if not pat:
-                    continue
-                grid = pat.grid.get(inst.id)
-                if not grid or not any(v > 0 for v in grid):
-                    continue
-                step_dur = pat.length / len(grid)
-                # BeatTrack.volume is a velocity scale (%) — same as the engine.
-                vscale = (bt.volume if bt.volume is not None else 100) / 100.0
-                notes = []
-                for i, v in enumerate(grid):
-                    if v > 0:
-                        notes.append({
-                            'pitch': inst.pitch,
-                            'velocity': max(1, min(127, int(round(v * vscale)))),
-                            'start': i * step_dur,
-                            'duration': step_dur * 0.8,
-                        })
-                placements.append({
-                    'pattern': {'notes': notes, 'length': pat.length},
-                    'time': bp.time,
-                    'transpose': 0,
-                    'repeats': bp.repeats or 1,
-                })
-            if placements:
-                beat_tracks.append({
-                    'name': inst.name, 'channel': inst.channel,
-                    'bank': inst.bank, 'program': inst.program,
-                    'volume': 100, 'placements': placements,
-                })
-
-        return {
-            'bpm': self.bpm, 'tsNum': self.ts_num, 'tsDen': self.ts_den,
-            'tracks': melodic_tracks + beat_tracks,
-        }
+        """Arrangement dict for MIDI export / the fallback renderers.
+        Built by core.schedule (the one schedule builder)."""
+        from .core.schedule import midi_arrangement
+        return midi_arrangement(self)
 
     # Serialization
     def to_json(self) -> str:
