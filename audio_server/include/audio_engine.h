@@ -15,6 +15,8 @@
 #include <functional>
 #include <mutex>
 #include <vector>
+#include <thread>
+#include <chrono>
 
 struct AudioEngineConfig {
     float sample_rate  = 44100.0f;
@@ -125,7 +127,37 @@ public:
     // Close stream and free resources.
     void close();
 
-    bool is_open() const { return stream_ != nullptr; }
+    // True when a callback is running: a PortAudio stream or the headless
+    // live driver (start_driver).
+    bool is_open() const { return callback_live(); }
+
+    // -----------------------------------------------------------------------
+    // Headless live path (tests / observability — no audio hardware)
+    // -----------------------------------------------------------------------
+    // The live path (process_block: command queue, schedule swaps, setup
+    // restore, loop wrap, graph retirement) normally only runs inside the
+    // PortAudio callback, so nothing but a human with speakers exercised it.
+    // These drive the SAME process_block without a device.
+
+    // Start a thread that calls process_block() like the audio callback.
+    // realtime=true paces it at block cadence (sleep_until); false runs as
+    // fast as possible (stress tests). capture=true records the output
+    // (interleaved stereo, capped at ~10 minutes) for take_capture().
+    // Fails if a real PortAudio stream is open.
+    std::string start_driver(bool realtime, bool capture);
+    void        stop_driver();
+    bool        driver_running() const { return driver_running_.load(std::memory_order_acquire); }
+    // Return and clear the captured interleaved-stereo output.
+    std::vector<float> take_capture();
+
+    // Run n blocks of process_block() synchronously on the calling thread and
+    // return the interleaved stereo output. Deterministic: use for tests that
+    // need exact block boundaries. Returns empty if a callback is live.
+    std::vector<float> pump(int n_blocks);
+
+    // Counters / timings as a JSON object string (see engine_stats in
+    // protocol.h). reset_window zeroes the per-window block timing stats.
+    std::string stats_json(bool reset_window);
 
     // -----------------------------------------------------------------------
     // Graph management (main thread)
@@ -319,5 +351,45 @@ private:
         void* user_data
     );
 
+    // process_block = timing/counters wrapper around process_block_inner.
     void process_block(float* out_L, float* out_R, int frames);
+    void process_block_inner(float* out_L, float* out_R, int frames);
+
+    bool callback_live() const {
+        return stream_ != nullptr || driver_running_.load(std::memory_order_acquire);
+    }
+
+    // --- Headless driver ---
+    void driver_loop();
+    std::thread              driver_thread_;
+    std::atomic<bool>        driver_running_  { false };
+    bool                     driver_realtime_ = true;
+    std::atomic<bool>        capture_on_      { false };
+    std::mutex               capture_mutex_;
+    std::vector<float>       capture_;
+    std::vector<float>       driver_L_, driver_R_;
+
+    // --- Observability (engine_stats / ARRANGER_ENGINE_DEBUG=1) ---
+    // Audio-thread-written counters are relaxed atomics: a handful of
+    // increments + two clock reads per block, cheap enough to leave on.
+    bool                     debug_log_ = false;      // [ENGDBG] lines to stderr
+    std::atomic<uint64_t>    st_blocks_          { 0 };
+    std::atomic<uint64_t>    st_block_ns_sum_    { 0 };   // window
+    std::atomic<uint64_t>    st_block_ns_max_    { 0 };   // window
+    std::atomic<uint64_t>    st_window_blocks_   { 0 };
+    std::atomic<uint64_t>    st_overruns_        { 0 };   // block took > its duration
+    std::atomic<uint64_t>    st_hot_swaps_       { 0 };   // graph replaced while playing
+    std::atomic<uint64_t>    st_orphan_releases_ { 0 };   // notes cut by schedule swap
+    std::atomic<uint64_t>    st_schedule_swaps_  { 0 };   // swaps taken on audio thread
+    std::atomic<uint64_t>    st_params_applied_  { 0 };   // SetParam drained
+    std::atomic<uint64_t>    st_set_graph_calls_ { 0 };
+    Graph*                   st_last_graph_ = nullptr;   // audio thread only
+    // Separate window for the periodic [ENGDBG] print so it doesn't disturb
+    // engine_stats windows.
+    std::atomic<uint64_t>    dbg_block_ns_max_   { 0 };
+    uint64_t                 dbg_last_blocks_    = 0;
+    uint64_t                 dbg_last_overruns_  = 0;
+    std::chrono::steady_clock::time_point dbg_last_print_ {};
+    // Last set_graph breakdown (main thread only, under graph_mutex_).
+    std::string              last_set_graph_json_ = "null";
 };

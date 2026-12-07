@@ -10,6 +10,9 @@
 #include <stdexcept>
 #include <cassert>
 #include <algorithm>
+#include <cstdlib>
+#include <chrono>
+#include <thread>
 
 #ifndef AS_PLATFORM_WINDOWS
 #include <unistd.h>
@@ -81,6 +84,10 @@ static std::vector<uint8_t> make_wav(const std::vector<float>& pcm_interleaved,
 // ---------------------------------------------------------------------------
 
 AudioEngine::AudioEngine(const AudioEngineConfig& cfg) : cfg_(cfg) {
+    // Opt-in [ENGDBG] logging, mirrors ARRANGER_UI_DEBUG on the Python side.
+    if (const char* e = std::getenv("ARRANGER_ENGINE_DEBUG"))
+        debug_log_ = (*e && std::strcmp(e, "0") != 0);
+
     // Headless/offline: never touch the audio hardware. render_offline() is
     // pure DSP and needs no device; skipping Pa_Initialize avoids contention
     // with any other process holding the device.
@@ -156,6 +163,7 @@ std::string AudioEngine::open() {
 
 void AudioEngine::close() {
     stop();
+    stop_driver();
     if (stream_) {
         PaError err;
         err = Pa_StopStream(static_cast<PaStream*>(stream_));
@@ -181,12 +189,22 @@ void AudioEngine::close() {
 }
 
 std::string AudioEngine::set_graph(const std::string& graph_json) {
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count(); };
+    st_set_graph_calls_.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t created_before   = NodeLifetime::created.load(std::memory_order_relaxed);
+    const uint64_t destroyed_before = NodeLifetime::destroyed.load(std::memory_order_relaxed);
+
+    const auto t0 = clk::now();
     std::string err;
     auto g = Graph::from_json(graph_json, err);
     if (!g) return err;
+    const auto t_built = clk::now();
 
     if (!g->activate(cfg_.sample_rate, cfg_.block_size))
         return "Graph activation failed";
+    const auto t_active = clk::now();
 
     // Extract BPM from graph JSON if present
     try {
@@ -214,7 +232,8 @@ std::string AudioEngine::set_graph(const std::string& graph_json) {
         // Wait for the audio thread to complete at least one block with the
         // new graph.  The stream may not be open yet (first set_graph call),
         // in which case no callback will ever fire and we just free immediately.
-        if (stream_) {
+        const auto t_swap = clk::now();
+        if (callback_live()) {
             // Spin with a short yield — typically resolves in < 1 callback
             // period (~10 ms).  No busy-wait: sched_yield lets the audio
             // thread run.  Timeout after 500 ms to avoid deadlock if the
@@ -231,8 +250,47 @@ std::string AudioEngine::set_graph(const std::string& graph_json) {
             }
         }
 
+        const auto t_waited = clk::now();
+
         // Now safe to destroy the old graph: the audio thread has moved on.
         retiring_graph_.reset();
+
+        // --- Observability: what did this rebuild cost? ---
+        const uint64_t created   = NodeLifetime::created.load(std::memory_order_relaxed)   - created_before;
+        const uint64_t destroyed = NodeLifetime::destroyed.load(std::memory_order_relaxed) - destroyed_before;
+        const bool playing = playing_.load(std::memory_order_relaxed);
+        json nodes = json::array();
+        const Graph::NodeTiming* slowest = nullptr;
+        for (const auto& t : owned_graph_->node_timings()) {
+            nodes.push_back({{"id", t.id}, {"type", t.type},
+                             {"build_ms", t.build_ms}, {"activate_ms", t.activate_ms}});
+            if (!slowest || t.build_ms + t.activate_ms > slowest->build_ms + slowest->activate_ms)
+                slowest = &t;
+        }
+        json rec = {
+            {"build_ms",      ms(t0, t_built)},
+            {"activate_ms",   ms(t_built, t_active)},
+            {"swap_wait_ms",  ms(t_swap, t_waited)},
+            {"total_ms",      ms(t0, clk::now())},
+            {"nodes_created",   created},
+            {"nodes_destroyed", destroyed},
+            {"while_playing", playing},
+            {"nodes", nodes},
+        };
+        last_set_graph_json_ = rec.dump();
+        if (debug_log_) {
+            fprintf(stderr,
+                "[ENGDBG] set_graph #%llu: %zu nodes, created %llu destroyed %llu, "
+                "build %.1f ms + activate %.1f ms + swap-wait %.1f ms%s%s%s%s\n",
+                (unsigned long long)st_set_graph_calls_.load(std::memory_order_relaxed),
+                owned_graph_->node_timings().size(),
+                (unsigned long long)created, (unsigned long long)destroyed,
+                ms(t0, t_built), ms(t_built, t_active), ms(t_swap, t_waited),
+                playing ? " WHILE PLAYING" : "",
+                slowest ? " (slowest: " : "",
+                slowest ? slowest->id.c_str() : "",
+                slowest ? ")" : "");
+        }
     }
     return {};
 }
@@ -383,7 +441,7 @@ void AudioEngine::set_tempo_map(TempoMap map) {
     tempo_map_.store(next.get(), std::memory_order_release);
     std::unique_ptr<const TempoMap> retiring = std::move(owned_tempo_);
     owned_tempo_ = std::move(next);
-    if (stream_ && retiring) {
+    if (callback_live() && retiring) {
         for (int i = 0; i < 5000; ++i) {   // <= ~500 ms, normally one block
             if (graph_epoch_.load(std::memory_order_acquire) > epoch_before)
                 break;
@@ -447,6 +505,26 @@ void AudioEngine::send_param_cmd(const std::string& node_id,
 
 void AudioEngine::poll() {
     drain_transport_callbacks();
+
+    // Periodic [ENGDBG] callback-health line, at most once a second, only
+    // when blocks actually ran. poll() rides get_position, which the UI
+    // polls continuously during playback.
+    if (!debug_log_) return;
+    auto now = std::chrono::steady_clock::now();
+    if (now - dbg_last_print_ < std::chrono::seconds(1)) return;
+    uint64_t blocks = st_blocks_.load(std::memory_order_relaxed);
+    if (blocks == dbg_last_blocks_) return;
+    uint64_t overruns = st_overruns_.load(std::memory_order_relaxed);
+    double max_us = dbg_block_ns_max_.exchange(0, std::memory_order_relaxed) / 1000.0;
+    double budget_us = 1e6 * cfg_.block_size / cfg_.sample_rate;
+    fprintf(stderr, "[ENGDBG] callback: %llu blocks, max %.0f us (budget %.0f us), "
+                    "%llu new overruns, playing=%d\n",
+            (unsigned long long)(blocks - dbg_last_blocks_), max_us, budget_us,
+            (unsigned long long)(overruns - dbg_last_overruns_),
+            (int)playing_.load(std::memory_order_relaxed));
+    dbg_last_blocks_   = blocks;
+    dbg_last_overruns_ = overruns;
+    dbg_last_print_    = now;
 }
 
 void AudioEngine::drain_transport_callbacks() {
@@ -612,6 +690,27 @@ int AudioEngine::pa_callback(const void* /*input*/, void* output,
 }
 
 void AudioEngine::process_block(float* L, float* R, int frames) {
+    const auto t0 = std::chrono::steady_clock::now();
+    process_block_inner(L, R, frames);
+    const uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+
+    // Single writer (this thread); a concurrent reset from stats_json() can
+    // at worst lose one sample of the max — fine for diagnostics.
+    st_blocks_.fetch_add(1, std::memory_order_relaxed);
+    st_window_blocks_.fetch_add(1, std::memory_order_relaxed);
+    st_block_ns_sum_.fetch_add(ns, std::memory_order_relaxed);
+    if (ns > st_block_ns_max_.load(std::memory_order_relaxed))
+        st_block_ns_max_.store(ns, std::memory_order_relaxed);
+    if (ns > dbg_block_ns_max_.load(std::memory_order_relaxed))
+        dbg_block_ns_max_.store(ns, std::memory_order_relaxed);
+    const double budget_ns = 1e9 * frames / cfg_.sample_rate;
+    if (static_cast<double>(ns) > budget_ns)
+        st_overruns_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AudioEngine::process_block_inner(float* L, float* R, int frames) {
     // Process pending commands
     {
         std::lock_guard<std::mutex> lk(cmd_mutex_);
@@ -659,6 +758,7 @@ void AudioEngine::process_block(float* L, float* R, int frames) {
                 case Cmd::SetParam: {
                     Graph* g = active_graph_.load(std::memory_order_acquire);
                     if (g) g->set_param(ce.node_id, ce.param, ce.value);
+                    st_params_applied_.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
             }
@@ -677,8 +777,16 @@ void AudioEngine::process_block(float* L, float* R, int frames) {
 
     // Check for pending schedule swap
     bool schedule_swapped = dispatcher_.check_pending();
+    if (schedule_swapped) st_schedule_swaps_.fetch_add(1, std::memory_order_relaxed);
 
     Graph* graph = active_graph_.load(std::memory_order_acquire);
+    if (graph != st_last_graph_) {
+        // A replaced graph while playing = every held voice, tail and model
+        // state in the old instances is gone (until P2 adopts unchanged nodes).
+        if (st_last_graph_ && graph && playing_.load(std::memory_order_relaxed))
+            st_hot_swaps_.fetch_add(1, std::memory_order_relaxed);
+        st_last_graph_ = graph;
+    }
 
     // Restore channel setup state if:
     // 1. A schedule was just swapped during playback, OR
@@ -710,6 +818,7 @@ void AudioEngine::process_block(float* L, float* R, int frames) {
             if (Node* n = graph->find_node(an.node_id))
                 n->note_off(an.channel, an.pitch);
         }
+        st_orphan_releases_.fetch_add(orphans.size(), std::memory_order_relaxed);
     }
 
     bool now_playing = playing_.load(std::memory_order_relaxed);
@@ -829,6 +938,11 @@ std::vector<float> AudioEngine::render_offline(float tail_seconds, double durati
     // Pause real-time stream so the callback doesn't race with our render.
     // Pa_StopStream waits for the current callback to finish before returning.
     bool stream_was_running = stream_ != nullptr;
+    // The headless driver is a callback too: park it for the render.
+    const bool driver_was_running = driver_running();
+    const bool driver_was_realtime = driver_realtime_;
+    const bool driver_was_capturing = capture_on_.load(std::memory_order_relaxed);
+    if (driver_was_running) stop_driver();
     double saved_beat = current_beat_.load(std::memory_order_relaxed);
     if (stream_was_running) {
         PaError stop_err = Pa_StopStream(static_cast<PaStream*>(stream_));
@@ -912,6 +1026,11 @@ std::vector<float> AudioEngine::render_offline(float tail_seconds, double durati
             fprintf(stderr, "[AudioEngine] render_offline Pa_StartStream: %s\n",
                     Pa_GetErrorText(resume_err));
     }
+    if (driver_was_running) {
+        dispatcher_.seek(saved_beat);
+        current_beat_.store(saved_beat, std::memory_order_relaxed);
+        start_driver(driver_was_realtime, driver_was_capturing);
+    }
 
     return output;
 }
@@ -920,4 +1039,123 @@ std::vector<uint8_t> AudioEngine::render_offline_wav(float tail_seconds, double 
     auto pcm = render_offline(tail_seconds, duration_beats);
     if (pcm.empty()) return {};
     return make_wav(pcm, static_cast<int>(cfg_.sample_rate), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Headless live driver (tests / observability)
+// ---------------------------------------------------------------------------
+
+std::string AudioEngine::start_driver(bool realtime, bool capture) {
+    if (stream_) return "a PortAudio stream is open; the headless driver would race it";
+    stop_driver();
+    driver_L_.assign(MAX_BLOCK_SIZE, 0.0f);
+    driver_R_.assign(MAX_BLOCK_SIZE, 0.0f);
+    driver_realtime_ = realtime;
+    capture_on_.store(capture, std::memory_order_relaxed);
+    driver_running_.store(true, std::memory_order_release);
+    driver_thread_ = std::thread([this] { driver_loop(); });
+    return {};
+}
+
+void AudioEngine::stop_driver() {
+    driver_running_.store(false, std::memory_order_release);
+    if (driver_thread_.joinable()) driver_thread_.join();
+}
+
+void AudioEngine::driver_loop() {
+    using clk = std::chrono::steady_clock;
+    const int frames = cfg_.block_size;
+    const auto period = std::chrono::duration_cast<clk::duration>(
+        std::chrono::duration<double>(frames / static_cast<double>(cfg_.sample_rate)));
+    // ~10 minutes of interleaved stereo; beyond that capture silently stops.
+    const size_t cap = static_cast<size_t>(cfg_.sample_rate) * 2 * 600;
+    auto next = clk::now();
+    while (driver_running_.load(std::memory_order_acquire)) {
+        process_block(driver_L_.data(), driver_R_.data(), frames);
+        if (capture_on_.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lk(capture_mutex_);
+            if (capture_.size() < cap) {
+                for (int i = 0; i < frames; ++i) {
+                    capture_.push_back(driver_L_[i]);
+                    capture_.push_back(driver_R_[i]);
+                }
+            }
+        }
+        if (driver_realtime_) {
+            next += period;
+            std::this_thread::sleep_until(next);
+        } else {
+            std::this_thread::yield();
+        }
+    }
+}
+
+std::vector<float> AudioEngine::take_capture() {
+    std::lock_guard<std::mutex> lk(capture_mutex_);
+    std::vector<float> out;
+    out.swap(capture_);
+    return out;
+}
+
+std::vector<float> AudioEngine::pump(int n_blocks) {
+    std::vector<float> out;
+    if (callback_live() || n_blocks <= 0) return out;
+    const int frames = cfg_.block_size;
+    std::vector<float> L(frames), R(frames);
+    out.reserve(static_cast<size_t>(n_blocks) * frames * 2);
+    for (int b = 0; b < n_blocks; ++b) {
+        process_block(L.data(), R.data(), frames);
+        for (int i = 0; i < frames; ++i) {
+            out.push_back(L[i]);
+            out.push_back(R[i]);
+        }
+    }
+    return out;
+}
+
+std::string AudioEngine::stats_json(bool reset_window) {
+    const uint64_t wblocks = reset_window
+        ? st_window_blocks_.exchange(0, std::memory_order_relaxed)
+        : st_window_blocks_.load(std::memory_order_relaxed);
+    const uint64_t wsum = reset_window
+        ? st_block_ns_sum_.exchange(0, std::memory_order_relaxed)
+        : st_block_ns_sum_.load(std::memory_order_relaxed);
+    const uint64_t wmax = reset_window
+        ? st_block_ns_max_.exchange(0, std::memory_order_relaxed)
+        : st_block_ns_max_.load(std::memory_order_relaxed);
+    const uint64_t created   = NodeLifetime::created.load(std::memory_order_relaxed);
+    const uint64_t destroyed = NodeLifetime::destroyed.load(std::memory_order_relaxed);
+
+    json last;
+    {
+        std::lock_guard<std::mutex> lk(graph_mutex_);
+        last = json::parse(last_set_graph_json_);
+    }
+    size_t captured = 0;
+    {
+        std::lock_guard<std::mutex> lk(capture_mutex_);
+        captured = capture_.size() / 2;
+    }
+    json j = {
+        {"blocks",           st_blocks_.load(std::memory_order_relaxed)},
+        {"block_us_max",     wmax / 1000.0},
+        {"block_us_avg",     wblocks ? (wsum / 1000.0) / wblocks : 0.0},
+        {"block_budget_us",  1e6 * cfg_.block_size / cfg_.sample_rate},
+        {"overruns",         st_overruns_.load(std::memory_order_relaxed)},
+        {"hot_swaps",        st_hot_swaps_.load(std::memory_order_relaxed)},
+        {"orphan_releases",  st_orphan_releases_.load(std::memory_order_relaxed)},
+        {"schedule_swaps",   st_schedule_swaps_.load(std::memory_order_relaxed)},
+        {"params_applied",   st_params_applied_.load(std::memory_order_relaxed)},
+        {"set_graph_calls",  st_set_graph_calls_.load(std::memory_order_relaxed)},
+        // Process-wide (all engines in this process).
+        {"nodes_created",    created},
+        {"nodes_destroyed",  destroyed},
+        {"nodes_live",       created - destroyed},
+        {"last_set_graph",   last},
+        {"driver",           {{"running",  driver_running()},
+                              {"realtime", driver_realtime_},
+                              {"captured_frames", captured}}},
+        {"stream_open",      stream_ != nullptr},
+    };
+    return j.dump();
 }

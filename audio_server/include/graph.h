@@ -57,7 +57,21 @@ struct MeterSnapshot {
     bool  valid = false;
 };
 
+// Process-wide count of Node instances ever constructed / destroyed.
+// Observability only (engine_stats / ARRANGER_ENGINE_DEBUG): lets a test see
+// whether a graph edit rebuilt a node or reused it. Embedded as a member of
+// Node so no subclass constructor has to remember to count itself.
+struct NodeLifetime {
+    static std::atomic<uint64_t> created;
+    static std::atomic<uint64_t> destroyed;
+    NodeLifetime() { created.fetch_add(1, std::memory_order_relaxed); }
+    NodeLifetime(const NodeLifetime&) : NodeLifetime() {}
+    NodeLifetime& operator=(const NodeLifetime&) { return *this; }
+    ~NodeLifetime() { destroyed.fetch_add(1, std::memory_order_relaxed); }
+};
+
 class Node {
+    NodeLifetime lifetime_;
 public:
     std::string id;
 
@@ -210,7 +224,20 @@ public:
 
     const std::vector<std::string>& eval_order() const { return eval_order_; }
 
+    // Per-node construction cost of this graph, for engine_stats.
+    // build_ms = make_node + configure() (where model files load);
+    // activate_ms = activate() + initial set_param.
+    struct NodeTiming {
+        std::string id;
+        std::string type;
+        double build_ms    = 0.0;
+        double activate_ms = 0.0;
+    };
+    const std::vector<NodeTiming>& node_timings() const { return timings_; }
+
 private:
+    std::vector<NodeTiming>                       timings_;   // parallel to nodes_
+
     struct NodeEntry {
         std::unique_ptr<Node>        node;
         std::vector<Node::PortDecl>  ports;

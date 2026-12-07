@@ -1,0 +1,142 @@
+"""Live-path tests: drive the engine's real-time callback with no audio device.
+
+`render` (offline) bypasses the live path entirely — command queue, schedule
+swap on the audio thread, setup restore, graph retirement, loop wrap all live
+only in AudioEngine::process_block, which until now ran only inside the
+PortAudio callback. The `pump` / `driver_start` protocol commands run that
+same process_block headlessly, and `engine_stats` reports what it did
+(blocks, hot graph swaps, node instances created/destroyed, timings).
+
+These are the harness for design_docs/graph-live-editing.md (P0). The
+structural-edit test is xfail(strict) until P2 (node adoption) lands: when
+it starts passing, strict mode turns it red so the marker gets removed.
+"""
+import array
+import base64
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from standalone.arranger_engine import AudioServer, AudioEngineConfig  # noqa: E402
+import standalone.core.binding_engine  # noqa: F401,E402  (loads dynamic plugins)
+
+SR = 48000.0
+BLOCK = 512
+
+
+def _send(server, req):
+    resp = json.loads(server.handle(json.dumps(req)))
+    assert resp.get("status") == "ok", resp
+    return resp
+
+
+def _pcm(resp):
+    a = array.array("f")
+    a.frombytes(base64.b64decode(resp["data"]))
+    return a
+
+
+def _rms(a):
+    return math.sqrt(sum(x * x for x in a) / max(1, len(a)))
+
+
+def _server():
+    cfg = AudioEngineConfig()
+    cfg.enable_audio = False
+    cfg.sample_rate = SR
+    cfg.block_size = BLOCK
+    return AudioServer(cfg)
+
+
+def _graph(extra_fx=False):
+    """track_source -> wind synth [-> reverb] -> mixer (the app's real shape)."""
+    nodes = [
+        {"id": "track_t1", "type": "track_source"},
+        {"id": "synth", "type": "builtin.wind_instrument"},
+        {"id": "mixer", "type": "mixer", "channel_count": 1},
+    ]
+    conns = [{"from_node": "track_t1", "from_port": "events_out",
+              "to_node": "synth", "to_port": "events_in"}]
+    src = "synth"
+    if extra_fx:
+        nodes.append({"id": "fx", "type": "builtin.reverb"})
+        for ch in ("L", "R"):
+            conns.append({"from_node": "synth", "from_port": f"audio_out_{ch}",
+                          "to_node": "fx", "to_port": f"audio_in_{ch}"})
+        src = "fx"
+    for ch in ("L", "R"):
+        conns.append({"from_node": src, "from_port": f"audio_out_{ch}",
+                      "to_node": "mixer", "to_port": f"audio_in_{ch}_0"})
+    return {"cmd": "set_graph", "bpm": 120, "nodes": nodes, "connections": conns}
+
+
+def _sustained_note(server, beats=16.0):
+    _send(server, {"cmd": "set_schedule", "events": [
+        {"beat": 0.0, "type": "note_on", "node_id": "track_t1",
+         "channel": 0, "pitch": 60, "velocity": 110},
+        {"beat": beats, "type": "note_off", "node_id": "track_t1",
+         "channel": 0, "pitch": 60, "velocity": 0},
+    ]})
+
+
+def _stats(server):
+    return _send(server, {"cmd": "engine_stats"})["stats"]
+
+
+def test_pump_runs_the_live_path():
+    """play -> pump advances the transport and produces the scheduled note."""
+    s = _server()
+    _send(s, _graph())
+    _sustained_note(s)
+    before = _stats(s)["blocks"]
+    _send(s, {"cmd": "play"})
+    audio = _pcm(_send(s, {"cmd": "pump", "blocks": 40}))
+    pos = _send(s, {"cmd": "get_position"})
+    assert pos["playing"]
+    # 40 blocks of 512 @ 48k, 120 bpm = 0.853 beats
+    assert abs(pos["beat"] - 40 * BLOCK / SR * 2.0) < 1e-3
+    assert _stats(s)["blocks"] - before == 40
+    assert _rms(audio[len(audio) // 2:]) > 1e-3, "note through track_source should sound"
+
+
+def test_driver_thread_and_capture():
+    """The threaded driver plays in real time and records what it played."""
+    s = _server()
+    _send(s, _graph())
+    _sustained_note(s)
+    _send(s, {"cmd": "driver_start", "realtime": True, "capture": True})
+    with pytest.raises(AssertionError):      # pump refuses while a callback is live
+        _send(s, {"cmd": "pump", "blocks": 1})
+    _send(s, {"cmd": "play"})
+    time.sleep(0.3)
+    _send(s, {"cmd": "driver_stop"})
+    cap = _send(s, {"cmd": "take_capture"})
+    assert cap["frames"] > 0.15 * SR
+    assert _rms(_pcm(cap)) > 1e-3
+    assert _send(s, {"cmd": "get_position"})["beat"] > 0.3
+
+
+@pytest.mark.xfail(strict=True, reason="P2: set_graph rebuilds every node, "
+                   "so adding an effect cuts the held note")
+def test_structural_edit_keeps_sustained_voice():
+    """Adding a reverb while a note sustains must not restart the synth."""
+    s = _server()
+    _send(s, _graph())
+    _sustained_note(s)
+    _send(s, {"cmd": "play"})
+    before = _pcm(_send(s, {"cmd": "pump", "blocks": 60}))
+    created_before = _stats(s)["nodes_created"]
+
+    _send(s, _graph(extra_fx=True))
+    after = _pcm(_send(s, {"cmd": "pump", "blocks": 60}))
+    st = _stats(s)
+
+    # Only the reverb should be new; synth / source / mixer adopted.
+    assert st["nodes_created"] - created_before == 1, st["last_set_graph"]
+    tail = _rms(before[len(before) // 2:])
+    assert _rms(after[len(after) // 2:]) > 0.3 * tail, "held note was cut by the rebuild"

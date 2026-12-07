@@ -23,6 +23,24 @@ option(ENABLE_ESPEAK
 option(ENABLE_DIFFSINGER
     "Build DiffSinger neural singing plugin (requires onnxruntime + espeak-ng)"
     ON)
+# ThreadSanitizer build for the live-path stress test (test_live_stress).
+# Use a SEPARATE build dir — instrumented objects can't mix with normal ones:
+#   cmake -S audio_server -B audio_server/build-tsan -DARRANGER_TSAN=ON \
+#         -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENABLE_PYTHON_BINDINGS=OFF
+#   cmake --build audio_server/build-tsan --target test_live_stress
+option(ARRANGER_TSAN "Build with -fsanitize=thread (separate build dir)" OFF)
+# Where plugin .so files land (auto-loaded by the app from <repo>/plugins).
+get_filename_component(ARRANGER_PLUGINS_DIR "${CMAKE_SOURCE_DIR}/../plugins" ABSOLUTE)
+if(ARRANGER_TSAN)
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=thread)
+    # Never overwrite the app's real plugins / bindings with instrumented ones.
+    set(ARRANGER_PLUGINS_DIR "${CMAKE_BINARY_DIR}/plugins")
+    if(ENABLE_PYTHON_BINDINGS)
+        message(FATAL_ERROR "ARRANGER_TSAN: configure with -DENABLE_PYTHON_BINDINGS=OFF "
+                            "(the module would overwrite standalone/arranger_engine*.so)")
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Platform detection
@@ -223,7 +241,7 @@ if(PLATFORM_WINDOWS)
     # Export all symbols from the DLL
     target_link_options(audio_server_lib PRIVATE -Wl,--export-all-symbols)
     
-    get_filename_component(_plugins_dir "${CMAKE_SOURCE_DIR}/../plugins" ABSOLUTE)
+    set(_plugins_dir "${ARRANGER_PLUGINS_DIR}")
     set_target_properties(audio_server_lib PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY           "${_plugins_dir}"
         RUNTIME_OUTPUT_DIRECTORY_DEBUG     "${_plugins_dir}"
@@ -265,6 +283,11 @@ if(ENABLE_TESTS)
 
     add_executable(test_graph test/test_graph.cpp)
     target_link_libraries(test_graph PRIVATE audio_server_lib)
+
+    # Live-path concurrency stress (headless driver); see ARRANGER_TSAN above.
+    add_executable(test_live_stress test/test_live_stress.cpp)
+    target_link_libraries(test_live_stress PRIVATE audio_server_lib)
+    target_compile_options(test_live_stress PRIVATE -UNDEBUG)
 
     # The tests check results with assert(); keep them live in Release
     # (NDEBUG would otherwise compile every check away).
@@ -367,7 +390,7 @@ function(plugin_library name)
     # Use an absolute path resolved at configure time to avoid CMake silently
     # placing MODULE targets in the build tree.  Also set the per-config
     # variants so Debug/Release builds don't add a subdirectory.
-    get_filename_component(_plugins_dir "${CMAKE_SOURCE_DIR}/../plugins" ABSOLUTE)
+    set(_plugins_dir "${ARRANGER_PLUGINS_DIR}")
     set_target_properties(${target} PROPERTIES
         PREFIX ""
         LIBRARY_OUTPUT_DIRECTORY           "${_plugins_dir}"

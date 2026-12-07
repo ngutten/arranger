@@ -8,6 +8,7 @@ run.sh
 *~
 *.zip
 build/
+build-*/
 bin/
 *.so
 *.dll

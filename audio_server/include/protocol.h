@@ -110,6 +110,21 @@ constexpr const char* CMD_SET_NODE_CONFIG = "set_node_config";
 /// {node_id: str, port_id: str} → {status, data: str (JSON)}
 constexpr const char* CMD_GET_NODE_DATA = "get_node_data";
 
+// -- Observability / headless live path (tests, debugging) --
+// Engine counters + last set_graph cost breakdown.
+// {reset: bool (optional, zeroes block-timing window)} → {status, stats: {...}}
+constexpr const char* CMD_ENGINE_STATS  = "engine_stats";
+// Run the LIVE callback path (process_block) on a thread with no audio device.
+// {realtime: bool (default true), capture: bool (default false)} → {status}
+constexpr const char* CMD_DRIVER_START  = "driver_start";
+constexpr const char* CMD_DRIVER_STOP   = "driver_stop";     // → {status}
+// Captured driver output since the last call (cleared on read).
+// → {status, data: "<base64 f32 interleaved stereo>", frames, sample_rate}
+constexpr const char* CMD_TAKE_CAPTURE  = "take_capture";
+// Run n live blocks synchronously (no driver/stream may be running).
+// {blocks: int} → same shape as take_capture
+constexpr const char* CMD_PUMP          = "pump";
+
 // -------------------------------------------------------------------------
 // Graph description (JSON schema, documented as C++ comments)
 // -------------------------------------------------------------------------

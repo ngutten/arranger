@@ -8,8 +8,17 @@
 #include <unordered_set>
 #include <algorithm>
 #include <cstring>
+#include <chrono>
 
 using json = nlohmann::json;
+
+std::atomic<uint64_t> NodeLifetime::created   { 0 };
+std::atomic<uint64_t> NodeLifetime::destroyed { 0 };
+
+static double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+}
 
 // ---------------------------------------------------------------------------
 // BufferPool
@@ -72,6 +81,7 @@ std::unique_ptr<Graph> Graph::from_json(const std::string& j_str, std::string& e
     for (auto& jn : j.value("nodes", json::array())) {
         const std::string type = jn.value("type", "sine");
         const std::string nid  = jn.value("id",   "");
+        const auto t_build = std::chrono::steady_clock::now();
 
         // -------------------------------------------------------------------
         // pattern_source / beat_pattern_source — no plugin, just holds data
@@ -90,6 +100,7 @@ std::unique_ptr<Graph> Graph::from_json(const std::string& j_str, std::string& e
 
             g->node_index_[nid] = static_cast<int>(g->nodes_.size());
             g->nodes_.push_back(std::move(entry));
+            g->timings_.push_back({nid, type, ms_since(t_build), 0.0});
             continue;
         }
 
@@ -137,6 +148,7 @@ std::unique_ptr<Graph> Graph::from_json(const std::string& j_str, std::string& e
 
         g->node_index_[desc.id] = static_cast<int>(g->nodes_.size());
         g->nodes_.push_back(std::move(entry));
+        g->timings_.push_back({desc.id, type, ms_since(t_build), 0.0});
     }
 
     for (auto& jc : j.value("connections", json::array())) {
@@ -185,10 +197,13 @@ bool Graph::activate(float sample_rate, int max_block_size) {
     // Wire pattern source outputs into downstream plugin pattern input ports.
     wire_pattern_ports();
 
-    for (auto& entry : nodes_) {
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+        auto& entry = nodes_[i];
+        const auto t_act = std::chrono::steady_clock::now();
         entry.node->activate(sample_rate, max_block_size);
         for (auto& [k, v] : entry.init_params)
             entry.node->set_param(k, v);
+        if (i < timings_.size()) timings_[i].activate_ms = ms_since(t_act);
     }
 
     // Wire downstream processor nodes into each TrackSourceNode.

@@ -196,6 +196,39 @@ json ServerHandler::dispatch(const std::string& cmd, const json& req) {
     }
 
     // -------------------------------------------------------------------
+    // Observability / headless live path
+    if (cmd == protocol::CMD_ENGINE_STATS) {
+        return {{"status", "ok"},
+                {"stats", json::parse(engine_.stats_json(req.value("reset", false)))}};
+    }
+    if (cmd == protocol::CMD_DRIVER_START) {
+        std::string err = engine_.start_driver(req.value("realtime", true),
+                                               req.value("capture", false));
+        if (!err.empty()) return {{"status", "error"}, {"message", err}};
+        return {{"status", "ok"}};
+    }
+    if (cmd == protocol::CMD_DRIVER_STOP) {
+        engine_.stop_driver();
+        return {{"status", "ok"}};
+    }
+    if (cmd == protocol::CMD_TAKE_CAPTURE || cmd == protocol::CMD_PUMP) {
+        std::vector<float> pcm;
+        if (cmd == protocol::CMD_PUMP) {
+            if (engine_.is_open())
+                return {{"status", "error"},
+                        {"message", "pump needs no live stream/driver running"}};
+            pcm = engine_.pump(req.value("blocks", 1));
+        } else {
+            pcm = engine_.take_capture();
+        }
+        std::string b64 = base64_encode(
+            reinterpret_cast<const uint8_t*>(pcm.data()), pcm.size() * sizeof(float));
+        return {{"status", "ok"}, {"format", "raw_f32"}, {"data", b64},
+                {"sample_rate", (int)engine_.sample_rate()}, {"channels", 2},
+                {"frames", (int)(pcm.size() / 2)}};
+    }
+
+    // -------------------------------------------------------------------
     if (cmd == protocol::CMD_NOTE_ON) {
         std::string node_id = req.value("node_id", "");
         int channel  = req.value("channel",  0);
