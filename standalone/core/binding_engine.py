@@ -729,6 +729,7 @@ class BindingEngine:
         self._last_graph_hash          = ""   # hash of graph STRUCTURE
         self._last_param_values: dict  = {}   # (node_id, port) -> float sent
         self._graph_rebuilds           = 0    # set_graph sends (observability)
+        self.graph_pending             = False  # engine still building a graph
         self._send_lock                = threading.Lock()
 
         # Cache playing state so is_playing doesn't need a round-trip every call.
@@ -782,6 +783,13 @@ class BindingEngine:
         import hashlib
         structure, values = split_graph_payload(payload)
         resp = self._send(payload)
+        # "pending": a heavy node (model / soundfont) is still loading on the
+        # engine's build worker. The engine orders later commands after it
+        # (schedule installs once it's live; params are replayed), so treat it
+        # as sent. A late failure comes back via get_position's graph_error.
+        if resp is not None and resp.get("status") == "pending":
+            self.graph_pending = True
+            resp = dict(resp, status="ok")
         if resp is not None and resp.get("status") == "ok":
             self._graph_rebuilds += 1
             self._last_graph_hash = hashlib.md5(
@@ -902,6 +910,13 @@ class BindingEngine:
             m = resp.get("meter")
             if m:
                 self._master_meter = m
+            self.graph_pending = bool(resp.get("graph_pending", False))
+            gerr = resp.get("graph_error")
+            if gerr:
+                # A background build failed after set_graph said "pending":
+                # forget the structure hash so the next mark_dirty resends.
+                print(f"[BindingEngine] set_graph failed: {gerr}")
+                self._last_graph_hash = ""
         return self._current_beat
 
     @property

@@ -40,13 +40,14 @@ using json = nlohmann::json;
 // the hammer phase runs. Reported, not asserted, until P4 makes it zero.
 // ---------------------------------------------------------------------------
 static std::atomic<bool>     g_counting { false };
-static std::thread::id       g_main_thread;
 static std::atomic<uint64_t> g_rt_allocs { 0 };
 static std::atomic<uint64_t> g_rt_frees  { 0 };
 
+// Count only calls made INSIDE the audio callback (not the main thread, not
+// the graph-build worker, not the driver loop's own bookkeeping).
 static inline bool off_main() {
     return g_counting.load(std::memory_order_relaxed) &&
-           std::this_thread::get_id() != g_main_thread;
+           AudioEngine::in_audio_callback();
 }
 void* operator new(std::size_t n) {
     if (off_main()) g_rt_allocs.fetch_add(1, std::memory_order_relaxed);
@@ -118,10 +119,17 @@ int main(int argc, char** argv) {
     cfg.enable_audio = false;
     cfg.sample_rate  = 48000.0f;
     cfg.block_size   = 256;
+    // Every set_graph goes to the background build worker and returns
+    // "pending", so deferred schedules / replayed params / worker publishes
+    // all race the main thread and the callback.
+    cfg.graph_build_wait_ms = 0;
     AudioEngine eng(cfg);
-    g_main_thread = std::this_thread::get_id();   // before the driver thread exists
 
-    assert(eng.set_graph(make_graph(false)).empty());
+    {
+        std::string r = eng.set_graph(make_graph(false));
+        assert(r.empty() || r == AudioEngine::GRAPH_PENDING);
+        eng.wait_for_build();
+    }
     assert(eng.set_schedule(make_schedule(0)).empty());
     eng.set_loop(0.0, 4.0);
     assert(eng.start_driver(/*realtime=*/false, /*capture=*/false).empty());

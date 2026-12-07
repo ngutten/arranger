@@ -83,6 +83,9 @@ json ServerHandler::dispatch(const std::string& cmd, const json& req) {
             // render_offline_wav() works without audio hardware.
         }
         std::string err = engine_.set_graph(req.dump());
+        // Still building (loading a model / soundfont) in the background:
+        // the caller carries on; later commands are ordered after it.
+        if (err == AudioEngine::GRAPH_PENDING) return {{"status", "pending"}};
         if (!err.empty()) return {{"status", "error"}, {"message", err}};
         return {{"status", "ok"}};
     }
@@ -147,14 +150,19 @@ json ServerHandler::dispatch(const std::string& cmd, const json& req) {
             channels.push_back({{"peak_l", c.peak_l}, {"peak_r", c.peak_r},
                                 {"rms_l",  c.rms_l},  {"rms_r",  c.rms_r}});
         }
-        return {{"status", "ok"},
+        json resp = {{"status", "ok"},
                 {"beat",    engine_.current_beat()},
                 {"playing", engine_.is_playing()},
                 {"bpm",     engine_.current_bpm()},
                 {"meter",   {{"peak_l", m.peak_l}, {"peak_r", m.peak_r},
                              {"rms_l",  m.rms_l},  {"rms_r",  m.rms_r},
                              {"gr",     m.gain_reduction}, {"valid", m.valid},
-                             {"channels", channels}}}};
+                             {"channels", channels}}},
+                {"graph_pending", engine_.build_busy()}};
+        // A background graph build that failed after set_graph said "pending".
+        std::string gerr = engine_.take_async_graph_error();
+        if (!gerr.empty()) resp["graph_error"] = gerr;
+        return resp;
     }
 
     // -------------------------------------------------------------------

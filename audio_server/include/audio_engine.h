@@ -17,6 +17,7 @@
 #include <vector>
 #include <thread>
 #include <chrono>
+#include <condition_variable>
 
 struct AudioEngineConfig {
     float sample_rate  = 44100.0f;
@@ -28,6 +29,16 @@ struct AudioEngineConfig {
     // tests and headless renders so a busy audio device (another process, a
     // browser tab) can't interfere. Live playback requires this true.
     bool  enable_audio = true;
+    // set_graph builds on a worker thread and waits up to this long for the
+    // result. Faster builds (nearly all: unchanged nodes are adopted) return
+    // "ok" as before; a slower one (loading a model / soundfont) returns
+    // "pending" and finishes in the background. 0 = always background
+    // (tests); negative = always wait.
+    int   graph_build_wait_ms = 20;
+    // Tests only: the build worker sleeps this long before each build, to
+    // hold a "build in progress" window open deterministically (a real model
+    // load is only slow the first time — the OS caches the files).
+    int   graph_build_test_delay_ms = 0;
 };
 
 // Piecewise-constant tempo map: holds BPM at each beat position.
@@ -155,6 +166,10 @@ public:
     // need exact block boundaries. Returns empty if a callback is live.
     std::vector<float> pump(int n_blocks);
 
+    // True while the calling thread is inside process_block (the audio
+    // callback, the headless driver, or pump). For RT-safety checks.
+    static bool in_audio_callback();
+
     // Counters / timings as a JSON object string (see engine_stats in
     // protocol.h). reset_window zeroes the per-window block timing stats.
     std::string stats_json(bool reset_window);
@@ -163,9 +178,23 @@ public:
     // Graph management (main thread)
     // -----------------------------------------------------------------------
 
-    // Parse graph JSON, build nodes, activate, swap in atomically.
-    // Returns error string on failure.
+    // Parse graph JSON, build nodes, activate, swap in atomically — on the
+    // graph-build worker. Returns error string on failure, "" when published,
+    // or GRAPH_PENDING when the build is still running after
+    // cfg.graph_build_wait_ms. While a build is pending:
+    //   set_schedule  -> installed (with lyric delivery) after the publish
+    //   set_param     -> applied now AND replayed after the publish
+    //   prerender / render / set_node_config / pump -> wait for the build
+    //   get_node_data -> "[]";  transport-stop callbacks -> deferred
+    // A newer set_graph replaces a queued (not yet started) one.
+    static constexpr const char* GRAPH_PENDING = "pending";
     std::string set_graph(const std::string& graph_json);
+    // Block until no graph build or deferred delivery is outstanding.
+    void wait_for_build();
+    bool build_busy();
+    // One-shot: error from a background build that finished after its
+    // set_graph returned GRAPH_PENDING ("" if none).
+    std::string take_async_graph_error();
 
     // -----------------------------------------------------------------------
     // Schedule management (main thread)
@@ -275,7 +304,7 @@ private:
     std::atomic<Graph*>          active_graph_  { nullptr };
     std::unique_ptr<Graph>       owned_graph_;
     std::unique_ptr<Graph>       retiring_graph_;
-    std::mutex                   graph_mutex_;
+    mutable std::mutex           graph_mutex_;   // const meter readers lock it too
     std::atomic<uint64_t>        graph_epoch_   { 0 };
 
     // Dispatcher — lives on audio thread
@@ -388,6 +417,32 @@ private:
     bool callback_live() const {
         return stream_ != nullptr || driver_running_.load(std::memory_order_acquire);
     }
+
+    // --- Graph build worker (P3) ---
+    // build_mutex_ guards every build_* / deferred_* / async_error_ field.
+    // Invariant: while build_busy_ is true the MAIN thread makes no plugin
+    // calls (the worker may be configuring/activating new instances, or
+    // delivering lyrics), so plugin lifecycle calls never run concurrently.
+    std::string build_and_publish(const std::string& graph_json);   // worker
+    void build_worker_loop();
+    void ensure_build_worker();
+    void stop_build_worker();
+    std::thread              build_thread_;
+    std::mutex               build_mutex_;
+    std::condition_variable  build_cv_;        // -> worker
+    std::condition_variable  build_done_cv_;   // -> waiters
+    std::string              build_job_;
+    bool                     build_job_ready_ = false;
+    bool                     build_busy_      = false;
+    bool                     build_stop_      = false;
+    uint64_t                 build_submitted_ = 0;   // seq of latest job
+    uint64_t                 build_done_seq_  = 0;   // seq of last finished job
+    std::string              build_done_err_;
+    std::string              async_error_;
+    std::unique_ptr<Schedule> deferred_sched_;
+    struct DeferredParam { std::string node_id, param; float value; };
+    std::vector<DeferredParam> deferred_params_;
+    void deliver_schedule(std::unique_ptr<Schedule> sched);   // lyric push + swap
 
     // --- Headless driver ---
     void driver_loop();

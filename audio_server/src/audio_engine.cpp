@@ -169,6 +169,7 @@ std::string AudioEngine::open() {
 
 void AudioEngine::close() {
     stop();
+    stop_build_worker();   // finish any in-flight build before teardown
     stop_driver();
     if (stream_) {
         PaError err;
@@ -193,19 +194,136 @@ void AudioEngine::close() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Graph build worker (P3)
+// ---------------------------------------------------------------------------
+
+void AudioEngine::ensure_build_worker() {
+    if (build_thread_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(build_mutex_);
+        build_stop_ = false;
+    }
+    build_thread_ = std::thread([this] { build_worker_loop(); });
+}
+
+void AudioEngine::stop_build_worker() {
+    if (!build_thread_.joinable()) return;
+    wait_for_build();
+    {
+        std::lock_guard<std::mutex> lk(build_mutex_);
+        build_stop_ = true;
+    }
+    build_cv_.notify_all();
+    build_thread_.join();
+}
+
 std::string AudioEngine::set_graph(const std::string& graph_json) {
+    // Cheap syntax check up front so a malformed payload still fails
+    // synchronously even when the build would go to the background.
+    try { (void)json::parse(graph_json); }
+    catch (const std::exception& e) { return std::string("JSON parse error: ") + e.what(); }
+
+    ensure_build_worker();
+    st_set_graph_calls_.fetch_add(1, std::memory_order_relaxed);
+    std::unique_lock<std::mutex> lk(build_mutex_);
+    build_job_       = graph_json;     // replaces a queued, unstarted job
+    build_job_ready_ = true;
+    build_busy_      = true;
+    const uint64_t seq = ++build_submitted_;
+    build_cv_.notify_all();
+
+    auto done = [&] { return build_done_seq_ >= seq; };
+    if (cfg_.graph_build_wait_ms == 0) return GRAPH_PENDING;   // always background
+    if (cfg_.graph_build_wait_ms < 0) {
+        build_done_cv_.wait(lk, done);
+    } else if (!build_done_cv_.wait_for(
+                   lk, std::chrono::milliseconds(cfg_.graph_build_wait_ms), done)) {
+        return GRAPH_PENDING;
+    }
+    // Finished in time: report its own result synchronously, as before
+    // (and don't ALSO report it later through take_async_graph_error).
+    if (build_done_seq_ != seq) return {};
+    if (!build_done_err_.empty() && async_error_ == build_done_err_) async_error_.clear();
+    return build_done_err_;
+}
+
+bool AudioEngine::build_busy() {
+    std::lock_guard<std::mutex> lk(build_mutex_);
+    return build_busy_;
+}
+
+void AudioEngine::wait_for_build() {
+    std::unique_lock<std::mutex> lk(build_mutex_);
+    build_done_cv_.wait(lk, [&] { return !build_busy_; });
+}
+
+std::string AudioEngine::take_async_graph_error() {
+    std::lock_guard<std::mutex> lk(build_mutex_);
+    std::string e;
+    e.swap(async_error_);
+    return e;
+}
+
+void AudioEngine::build_worker_loop() {
+    std::unique_lock<std::mutex> lk(build_mutex_);
+    for (;;) {
+        build_cv_.wait(lk, [&] { return build_stop_ || build_busy_; });
+        if (build_stop_) return;
+
+        if (build_job_ready_) {
+            // Build the LATEST graph (queued intermediate ones were replaced).
+            std::string job = std::move(build_job_);
+            build_job_ready_ = false;
+            const uint64_t seq = build_submitted_;
+            lk.unlock();
+            if (cfg_.graph_build_test_delay_ms > 0)
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(cfg_.graph_build_test_delay_ms));
+            std::string err = build_and_publish(job);
+            if (!err.empty())
+                fprintf(stderr, "[AudioEngine] set_graph failed: %s\n", err.c_str());
+            lk.lock();
+            build_done_seq_ = seq;
+            build_done_err_ = err;
+            if (!err.empty()) async_error_ = err;   // cleared if set_graph reports it
+            build_done_cv_.notify_all();
+            continue;   // a newer job is built before deferred work is delivered
+        }
+
+        // The latest graph is published: now deliver what waited for it.
+        if (deferred_sched_ || !deferred_params_.empty()) {
+            auto sched  = std::move(deferred_sched_);
+            auto params = std::move(deferred_params_);
+            deferred_params_.clear();
+            lk.unlock();
+            if (sched) deliver_schedule(std::move(sched));
+            // Replayed AFTER the payload-diff updates the build queued, so a
+            // knob moved during the build keeps its latest value.
+            for (auto& p : params) send_param_cmd(p.node_id, p.param, p.value);
+            lk.lock();
+            continue;   // more may have been deferred meanwhile
+        }
+
+        build_busy_ = false;
+        build_done_cv_.notify_all();
+    }
+}
+
+std::string AudioEngine::build_and_publish(const std::string& graph_json) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count(); };
-    st_set_graph_calls_.fetch_add(1, std::memory_order_relaxed);
     const uint64_t created_before   = NodeLifetime::created.load(std::memory_order_relaxed);
     const uint64_t destroyed_before = NodeLifetime::destroyed.load(std::memory_order_relaxed);
 
     const auto t0 = clk::now();
     std::string err;
-    // owned_graph_ is only replaced on this (main) thread under graph_mutex_,
-    // and set_graph is not re-entrant, so reading it here is safe. Nodes that
-    // are unchanged get adopted from it instead of rebuilt (P2).
+    // owned_graph_ is only replaced by this worker (under graph_mutex_, so
+    // main-thread readers that lock see a consistent pointer), so reading it
+    // here unlocked is safe. Unchanged nodes are adopted from it (P2). The
+    // build itself holds no engine lock: previews, meters and set_param stay
+    // live while a model loads.
     auto g = Graph::from_json(graph_json, err, owned_graph_.get());
     if (!g) return err;
     const auto t_built = clk::now();
@@ -312,11 +430,7 @@ std::string AudioEngine::set_graph(const std::string& graph_json) {
     return {};
 }
 
-std::string AudioEngine::set_schedule(const std::string& schedule_json) {
-    std::string err;
-    auto sched = Schedule::from_json(schedule_json, err);
-    if (!sched) return err;
-
+void AudioEngine::deliver_schedule(std::unique_ptr<Schedule> sched) {
     // Pre-deliver lyric syllables to singing plugins so they can pre-render
     // phonemes before playback starts.  NoteOn events with non-empty lyrics
     // are pushed in beat order to the target track_source node, which fans
@@ -363,6 +477,26 @@ std::string AudioEngine::set_schedule(const std::string& schedule_json) {
     drain_retired();
     // A schedule still pending was never seen by the audio thread: ours to free.
     delete dispatcher_.swap_schedule(sched.release());
+}
+
+
+std::string AudioEngine::set_schedule(const std::string& schedule_json) {
+    std::string err;
+    auto sched = Schedule::from_json(schedule_json, err);
+    if (!sched) return err;
+
+    // A graph build is in flight: the schedule targets the graph being built
+    // (new track sources, new singers), so hand it to the build worker, which
+    // delivers it right after publishing. A newer one replaces an older one.
+    {
+        std::lock_guard<std::mutex> lk(build_mutex_);
+        if (build_busy_) {
+            deferred_sched_ = std::move(sched);
+            return {};
+        }
+    }
+
+    deliver_schedule(std::move(sched));
 
     // With no callback running, install it now so arrangement_length() etc.
     // see it. With a callback live (playing OR stopped — the callback runs for
@@ -407,6 +541,7 @@ void AudioEngine::play() {
 }
 
 void AudioEngine::prerender() {
+    wait_for_build();   // plugin calls: never concurrent with a build
     // Call prerender() on all nodes in the active graph.
     // Called from the main thread before play() — the audio thread is
     // guaranteed not to be running (or at least not processing this graph).
@@ -521,6 +656,8 @@ float AudioEngine::current_bpm() const {
 }
 
 MeterSnapshot AudioEngine::master_meter() const {
+    // The build worker may publish (and free the old graph) concurrently.
+    std::lock_guard<std::mutex> lk(graph_mutex_);
     Graph* g = active_graph_.load(std::memory_order_acquire);
     if (!g) return {};
     // The terminal mixer node always serialises with id "mixer".
@@ -530,6 +667,7 @@ MeterSnapshot AudioEngine::master_meter() const {
 
 std::vector<MeterSnapshot> AudioEngine::channel_meters() const {
     std::vector<MeterSnapshot> out;
+    std::lock_guard<std::mutex> lk(graph_mutex_);
     Graph* g = active_graph_.load(std::memory_order_acquire);
     if (!g) return out;
     Node* n = g->find_node("mixer");
@@ -545,6 +683,11 @@ void AudioEngine::set_param(const std::string& nid, const std::string& param, fl
     // avoiding a data race between this (IPC/main) thread and the audio thread
     // which may be simultaneously reading &pi.value inside lilv_instance_run().
     send_param_cmd(nid, param, val);
+    // During a graph build, also replay it once the new graph is live: the
+    // node may be one being built, or the build's payload values (queued for
+    // adopted nodes) would otherwise land after this newer value.
+    std::lock_guard<std::mutex> lk(build_mutex_);
+    if (build_busy_) deferred_params_.push_back({nid, param, val});
 }
 
 void AudioEngine::send_cmd(Cmd c, double arg) {
@@ -672,8 +815,13 @@ void AudioEngine::poll() {
 }
 
 void AudioEngine::drain_transport_callbacks() {
+    if (!transport_stop_pending_.load(std::memory_order_acquire))
+        return;
+    // on_transport_stop() is a plugin call: not during a graph build. Leave
+    // it pending; a later poll() delivers it.
+    if (build_busy()) return;
     if (!transport_stop_pending_.exchange(false, std::memory_order_acq_rel))
-        return;    
+        return;
     // Prefer owned_graph_ (main-thread view) over active_graph_ to avoid the
     // atomic load and stay on the same thread as graph_mutex_.
     std::lock_guard<std::mutex> lk(graph_mutex_);
@@ -700,12 +848,14 @@ static TrackSourceNode* find_track_source(Graph* g, const std::string& node_id) 
 void AudioEngine::preview_note_on(const std::string& node_id, int channel,
                                    int pitch, int velocity)
 {
+    std::lock_guard<std::mutex> lk(graph_mutex_);   // worker may retire the graph
     Graph* g = active_graph_.load(std::memory_order_acquire);
     auto* src = find_track_source(g, node_id);
     if (src) src->preview_note_on(channel, pitch, velocity);
 }
 
 void AudioEngine::preview_note_off(const std::string& node_id, int channel, int pitch) {
+    std::lock_guard<std::mutex> lk(graph_mutex_);   // worker may retire the graph
     Graph* g = active_graph_.load(std::memory_order_acquire);
     auto* src = find_track_source(g, node_id);
     if (src) src->preview_note_off(channel, pitch);
@@ -714,12 +864,14 @@ void AudioEngine::preview_note_off(const std::string& node_id, int channel, int 
 void AudioEngine::preview_control_change(const std::string& node_id, int channel,
                                           int cc, int value)
 {
+    std::lock_guard<std::mutex> lk(graph_mutex_);   // worker may retire the graph
     Graph* g = active_graph_.load(std::memory_order_acquire);
     auto* src = find_track_source(g, node_id);
     if (src) src->preview_control_change(channel, cc, value);
 }
 
 void AudioEngine::preview_all_notes_off(const std::string& node_id) {
+    std::lock_guard<std::mutex> lk(graph_mutex_);   // worker may retire the graph
     Graph* g = active_graph_.load(std::memory_order_acquire);
     if (!node_id.empty()) {
         auto* src = dynamic_cast<TrackSourceNode*>(g ? g->find_node(node_id) : nullptr);
@@ -741,6 +893,9 @@ void AudioEngine::preview_all_notes_off(const std::string& node_id) {
 std::string AudioEngine::set_node_config(const std::string& node_id,
                                           const std::string& config_json)
 {
+    wait_for_build();   // configures the live plugin: not during a build
+    // With the build worker idle, nothing can publish/retire until the main
+    // thread (us) submits again, so the pointer stays valid below.
     Graph* g = active_graph_.load(std::memory_order_acquire);
     if (!g) return "no active graph";
 
@@ -790,6 +945,10 @@ std::string AudioEngine::set_node_config(const std::string& node_id,
 
 std::string AudioEngine::get_node_data(const std::string& node_id,
                                         const std::string& port_id) {
+    // Monitors poll this at UI rate: during a graph build, answer "no data"
+    // instead of blocking (and instead of calling a plugin concurrently with
+    // the worker's plugin calls).
+    if (build_busy()) return "[]";
     // Access from main thread; use the mutex-guarded owned graph
     // rather than the atomic active_graph_ (which the audio thread reads).
     std::lock_guard<std::mutex> lk(graph_mutex_);
@@ -833,9 +992,14 @@ int AudioEngine::pa_callback(const void* /*input*/, void* output,
     return paContinue;
 }
 
+static thread_local bool tl_in_callback = false;
+bool AudioEngine::in_audio_callback() { return tl_in_callback; }
+
 void AudioEngine::process_block(float* L, float* R, int frames) {
     const auto t0 = std::chrono::steady_clock::now();
+    tl_in_callback = true;
     process_block_inner(L, R, frames);
+    tl_in_callback = false;
     const uint64_t ns = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - t0).count());
@@ -995,6 +1159,10 @@ void AudioEngine::process_block_inner(float* L, float* R, int frames) {
 // ---------------------------------------------------------------------------
 
 std::vector<float> AudioEngine::render_offline(float tail_seconds, double duration_beats) {
+    // Render what the user last asked for: let an in-flight build publish
+    // (and its deferred schedule install) first.
+    wait_for_build();
+
     // Grab current graph and build a fresh schedule-driven render.
     // This runs on the IPC thread.  The PortAudio callback also calls
     // graph->process() on the audio thread, so we must stop the stream for
@@ -1194,6 +1362,9 @@ std::vector<float> AudioEngine::take_capture() {
 std::vector<float> AudioEngine::pump(int n_blocks) {
     std::vector<float> out;
     if (callback_live() || n_blocks <= 0) return out;
+    // pump IS the callback here; with no callback live the worker would free
+    // a retiring graph immediately, so don't let one publish mid-pump.
+    wait_for_build();
     const int frames = cfg_.block_size;
     std::vector<float> L(frames), R(frames);
     out.reserve(static_cast<size_t>(n_blocks) * frames * 2);
@@ -1241,6 +1412,7 @@ std::string AudioEngine::stats_json(bool reset_window) {
         {"schedule_swaps",   st_schedule_swaps_.load(std::memory_order_relaxed)},
         {"params_applied",   st_params_applied_.load(std::memory_order_relaxed)},
         {"set_graph_calls",  st_set_graph_calls_.load(std::memory_order_relaxed)},
+        {"build_busy",       build_busy()},
         // Process-wide (all engines in this process).
         {"nodes_created",    created},
         {"nodes_destroyed",  destroyed},
